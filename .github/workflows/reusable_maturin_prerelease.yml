@@ -73,6 +73,17 @@ jobs:
         run: "$VERSION_SCRIPT"
         shell: bash
 
+      # A crate whose build script runs a nested `cargo build --target-dir
+      # $OUT_DIR/...` (openjd-sessions builds its helper binary this way) puts
+      # a second target tree under the first. Under the default
+      # D:\a\<repo>\<repo>\target, one of its files is 263 characters, past
+      # Windows' 260-character MAX_PATH, and link.exe fails with LNK1104.
+      # A short target directory keeps those paths under the limit.
+      - name: Use a short Cargo target directory on Windows
+        if: runner.os == 'Windows'
+        run: echo "CARGO_TARGET_DIR=C:\\t" >> "$GITHUB_ENV"
+        shell: bash
+
       - name: Build wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
