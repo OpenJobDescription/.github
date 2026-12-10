@@ -14,7 +14,7 @@
 #                      the model bindings); `waiting` when blockers() finds a published parent capping another target
 #                      (the blocking parent's own release dispatches this repository again)
 #   dedupe()           one bump branch per repository, the open PR is the state: the same pins are a no-op; newer
-#                      releases rebuild the branch (exact lease on the PR's head) unless the fix agent or a person has
+#                      releases rebuild the branch (exact lease on the PR's head) unless a person (or an agent) has
 #                      touched the PR, which instead gets one comment ("close this PR to restart")
 #   sync_cargo_lock()  a tracked Cargo.lock moved to exactly the new crate versions (cargo update), in the same commit
 from __future__ import annotations
@@ -31,12 +31,22 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 import release_train as rt
-import rt_release
 from rt_pins import CARGO, PYTHON, Pin, PinError, find_pin, next_spec
 
 __all__ = ["PIN", "ORDER", "CRATE", "Parent", "Target", "Sources", "parse_parents", "resolve_targets", "blockers",
            "PinEdit", "BumpPlan", "plan_bump", "Decision", "dedupe", "comment_marker", "sync_cargo_lock", "POLICIES",
-           "PYPROJECT", "CARGO_LOCK"]
+           "PYPROJECT", "CARGO_LOCK", "git"]
+
+def git(repo: Path, *args: str, strip: bool = True) -> str:
+    """git in `repo` without the runner's git configuration or credentials (RuntimeError when it fails)."""
+    env: dict[str, str] = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env, check=False,
+                          timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed: {proc.stderr.strip()[-400:]}")
+    return proc.stdout.strip() if strip else proc.stdout
+
 
 PIN: str = "pin"
 ORDER: str = "order"
@@ -301,7 +311,7 @@ def sync_cargo_lock(repo: Path, rel: str, base_text: str, edits: list[PinEdit], 
     same released set). The manifest is resolved once with each crate pinned `=version`; the caller then writes it
     with the plain pins, as the real bump PRs record it. Returns whether a lock was updated."""
     cargo_edits: list[PinEdit] = [e for e in edits if e.pin.kind == CARGO]
-    if not cargo_edits or not rt_release.git(repo, "ls-files", "--", CARGO_LOCK):
+    if not cargo_edits or not git(repo, "ls-files", "--", CARGO_LOCK):
         return False
     cargo: str | None = shutil.which("cargo")
     if cargo is None:

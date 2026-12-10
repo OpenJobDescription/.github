@@ -2,18 +2,18 @@
 #
 # The route job of the release train (ojd_release_train.yml): what one event runs. Stdlib only.
 #
-#   schedule, workflow_dispatch     bump (a dispatch with release=true: release); a schedule run also polls the fix
-#                                   trains (fix_poll) when the caller passes the AWS role, and the plan job checks the
-#                                   weekly release
+#   schedule                        bump, then the release check (check): the weekly run releases what is merged
+#                                   when check-release finds it releasable
+#   workflow_dispatch               bump (with check=true: also the release check; with release=true: release)
 #   push to the default branch      the merge of this repository's bot/rt-bump PR: release; any other push: bump
 #                                   (replan against the new default branch)
 #   workflow_run "Release: Publish" a success of this repository's own release_publish.yml (on push or
 #                                   workflow_dispatch) of its release branch: publish (the children's dispatch; the
-#                                   repository's own workflow published)
-#   workflow_run <ci_workflow>      a failed pull_request run of this repository's own open bot/rt-bump PR that only
-#                                   the train has touched (no agent-modified or needs-human label, every commit the
-#                                   Actions bot's without an Agent-Session trailer) at the PR's current head: fix;
-#                                   none when the caller passes no AWS role
+#                                   repository's own workflow published); its failure: error
+#   workflow_run "Release: Bump"    a success of this repository's own release_bump.yml with its bump/X.Y.Z PR open:
+#                                   release-pr-opened; its failure: error
+#   workflow_run <ci_workflow>      the first attempt of a failed pull_request run of this repository's own open
+#                                   bot/rt-bump PR at the PR's current head: ci-failed (a person fixes the PR)
 #   anything else                   none, with a notice saying why
 #
 # Nothing here is read from a PR's content: a workflow_run's fields are compared, never executed or checked out, and a
@@ -28,27 +28,35 @@ from typing import Any, Callable
 
 import release_train as rt
 
-__all__ = ["Route", "route", "outputs", "summary", "PUBLISH_WORKFLOW", "PUBLISH_WORKFLOW_PATH"]
+__all__ = ["Route", "route", "outputs", "summary", "PUBLISH_WORKFLOW", "PUBLISH_WORKFLOW_PATH", "BUMP_WORKFLOW",
+           "BUMP_WORKFLOW_PATH"]
 
 PUBLISH_WORKFLOW: str = "Release: Publish"
 # The repositories' own Release: Publish (release_publish.yml), which runs on a push to the release branch or a
 # maintainer's dispatch. A workflow's name is free text any workflow file can claim; its path and event are not.
 PUBLISH_WORKFLOW_PATH: str = ".github/workflows/release_publish.yml"
 PUBLISH_EVENTS = frozenset({"push", "workflow_dispatch"})
-KINDS = frozenset({"bump", "release", "publish", "fix", "none"})
+# The repositories' own Release: Bump (release_bump.yml), which opens the bump/X.Y.Z release PR.
+BUMP_WORKFLOW: str = "Release: Bump"
+BUMP_WORKFLOW_PATH: str = ".github/workflows/release_bump.yml"
+RELEASE_PR_BRANCH = re.compile(r"bump/([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})")
+KINDS = frozenset({"bump", "release", "publish", "release-pr-opened", "ci-failed", "error", "none"})
 # The caller's node input (model, sessions, cli, worker-agent), shown in the summary only when it is this plain.
 NODE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+# The caller's ci_workflow name, carried to the notify job only when it is this plain.
+WORKFLOW_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._-]{0,99}")
 
 
 @dataclass(frozen=True)
 class Route:
     kind: str
-    fix_poll: bool = False
+    check: bool = False
     version: str = ""
     sha: str = ""
     pr: int = 0
     head_sha: str = ""
     run_id: int = 0
+    workflow: str = ""
     notice: str = ""
 
 
@@ -83,12 +91,34 @@ def _push(event: dict[str, Any], repo: str, api: Callable[..., Any]) -> Route:
     return Route("bump")
 
 
+def _run_id(run: dict[str, Any]) -> int:
+    run_id: Any = run.get("id")
+    return run_id if type(run_id) is int and run_id > 0 else 0
+
+
+def _own_run(run: dict[str, Any], repo: str, branch: str, path: str, events: frozenset[str]) -> str:
+    """Why a release workflow's run is not this repository's own `path` run on `branch`, or ""."""
+    if str((run.get("head_repository") or {}).get("full_name", "")).lower() != repo.lower() \
+            or run.get("head_branch") != branch:
+        return f"the {run.get('name')} run is not for this repository's {branch}"
+    if run.get("path") != path or run.get("event") not in events:
+        return f"the {run.get('name')} run is not {path} on {' or '.join(sorted(events))}"
+    return ""
+
+
+def _failed(run: dict[str, Any], workflow: str) -> Route:
+    """A failed release workflow: error (the notify job posts it), or none for any other unfinished conclusion."""
+    if run.get("conclusion") == "failure":
+        return Route("error", run_id=_run_id(run), workflow=workflow)
+    return _none(f"the {workflow} run concluded {run.get('conclusion') or 'without a conclusion'}")
+
+
 def _live_publish(run: dict[str, Any], repo: str, release_branch: str, api: Callable[..., Any]) -> Route:
-    if run.get("conclusion") != "success" or str((run.get("head_repository") or {}).get("full_name", "")).lower() \
-            != repo.lower() or run.get("head_branch") != release_branch:
-        return _none(f"the {PUBLISH_WORKFLOW} run did not succeed for this repository's {release_branch}")
-    if run.get("path") != PUBLISH_WORKFLOW_PATH or run.get("event") not in PUBLISH_EVENTS:
-        return _none(f"the {PUBLISH_WORKFLOW} run is not {PUBLISH_WORKFLOW_PATH} on push or workflow_dispatch")
+    why: str = _own_run(run, repo, release_branch, PUBLISH_WORKFLOW_PATH, PUBLISH_EVENTS)
+    if why:
+        return _none(why)
+    if run.get("conclusion") != "success":
+        return _failed(run, PUBLISH_WORKFLOW)
     head: str = str(run.get("head_sha", ""))
     tags: Any = api("GET", f"/repos/{repo}/tags?per_page=20")
     for tag in tags if isinstance(tags, list) else []:
@@ -98,18 +128,40 @@ def _live_publish(run: dict[str, Any], repo: str, release_branch: str, api: Call
     return _none(f"no X.Y.Z tag names the published commit {head[:12]}")
 
 
-def _fix(run: dict[str, Any], repo: str, api: Callable[..., Any]) -> Route:
-    """A fix route for a failed CI run of the untouched bump PR, or none with the reason."""
+def _release_pr_opened(run: dict[str, Any], repo: str, default_branch: str, api: Callable[..., Any]) -> Route:
+    """Release: Bump's run on the default branch: the release PR it opened, its failure, or none."""
+    why: str = _own_run(run, repo, default_branch, BUMP_WORKFLOW_PATH, frozenset({"workflow_dispatch"}))
+    if why:
+        return _none(why)
+    if run.get("conclusion") != "success":
+        return _failed(run, BUMP_WORKFLOW)
+    pulls: Any = api("GET", f"/repos/{repo}/pulls?state=open&per_page=100")
+    for pull in pulls if isinstance(pulls, list) else []:
+        head: dict[str, Any] = (pull.get("head") or {}) if isinstance(pull, dict) else {}
+        match = RELEASE_PR_BRANCH.fullmatch(str(head.get("ref", "")))
+        number: Any = pull.get("number") if isinstance(pull, dict) else None
+        if match and str((head.get("repo") or {}).get("full_name", "")).lower() == repo.lower() \
+                and type(number) is int and number > 0:
+            return Route("release-pr-opened", version=match.group(1), pr=number, run_id=_run_id(run),
+                         workflow=BUMP_WORKFLOW)
+    return _none(f"{BUMP_WORKFLOW} succeeded but no bump/X.Y.Z PR of this repository is open")
+
+
+def _ci_failed(run: dict[str, Any], repo: str, ci_workflow: str, api: Callable[..., Any]) -> Route:
+    """A ci-failed route for the first failed CI run of the bump PR at its head, or none with the reason."""
     if run.get("conclusion") != "failure":
-        return _none(f"the CI run concluded {run.get('conclusion') or 'without a conclusion'}; nothing to fix")
+        return _none(f"the CI run concluded {run.get('conclusion') or 'without a conclusion'}")
     if str((run.get("head_repository") or {}).get("full_name", "")).lower() != repo.lower():
         return _none("the CI run is for another repository's commit")
     if run.get("head_branch") != rt.BUMP_BRANCH or run.get("event") != "pull_request":
         return _none(f"the CI run is not a pull_request run of {rt.BUMP_BRANCH}")
-    run_id: Any = run.get("id")
+    # A re-run of the same commit was posted on its first attempt.
+    if run.get("run_attempt", 1) != 1:
+        return _none("the CI run is a re-run; its first attempt was reported")
+    run_id: int = _run_id(run)
     head: str = str(run.get("head_sha", ""))
     pulls: Any = run.get("pull_requests") or []
-    if type(run_id) is not int or run_id <= 0 or not rt.SHA.fullmatch(head) or not isinstance(pulls, list) or not pulls:
+    if not run_id or not rt.SHA.fullmatch(head) or not isinstance(pulls, list) or not pulls:
         return _none("the CI run names no pull request, run id and head commit")
     number: Any = (pulls[0] or {}).get("number")
     if type(number) is not int or number <= 0:
@@ -121,23 +173,22 @@ def _fix(run: dict[str, Any], repo: str, api: Callable[..., Any]) -> Route:
         return _none(f"PR #{number} is not this repository's open {rt.BUMP_BRANCH} PR")
     if pr_head.get("sha") != head:
         return _none(f"PR #{number} moved on since the CI run; its next run decides")
-    refusal: str = rt.agent_refusal(pr, api("GET", f"/repos/{repo}/pulls/{number}/commits"))
-    if refusal:
-        return _none(f"PR #{number}: {refusal}; a person takes it from here")
-    return Route("fix", pr=number, head_sha=head, run_id=run_id)
+    return Route("ci-failed", pr=number, head_sha=head, run_id=run_id, workflow=ci_workflow)
 
 
 def route(event_name: str, event: dict[str, Any], *, repo: str, default_branch: str, ref: str, mode: str,
-          schedule: str, release_input: str, ci_workflow: str, has_role: bool, api: Callable[..., Any],
+          release_input: str, check_input: str, ci_workflow: str, api: Callable[..., Any],
           release_branch: str = "") -> Route:
     if mode not in rt.MODES:
         return _none(f"unknown release train mode {mode!r}")
     if ref != f"refs/heads/{default_branch}":
         return _none(f"the release train runs only on the default branch {default_branch}")
     if event_name == "schedule":
-        return Route("bump", fix_poll=has_role)
+        return Route("bump", check=True)
     if event_name == "workflow_dispatch":
-        return Route("release" if _truthy(release_input) else "bump")
+        if _truthy(release_input):
+            return Route("release")
+        return Route("bump", check=_truthy(check_input))
     if event_name == "push":
         return _push(event, repo, api)
     if event_name == "workflow_run":
@@ -145,11 +196,11 @@ def route(event_name: str, event: dict[str, Any], *, repo: str, default_branch: 
         name: str = str(run.get("name", ""))
         if name == PUBLISH_WORKFLOW:
             return _live_publish(run, repo, release_branch or default_branch, api)
+        if name == BUMP_WORKFLOW:
+            return _release_pr_opened(run, repo, default_branch, api)
         if ci_workflow and name == ci_workflow:
-            if not has_role:
-                return _none("the caller passes no AWS role (role_arn), so no fix agent runs")
-            return _fix(run, repo, api)
-        return _none("the workflow run is neither Release: Publish nor the CI workflow")
+            return _ci_failed(run, repo, ci_workflow, api)
+        return _none("the workflow run is neither Release: Publish, Release: Bump nor the CI workflow")
     return _none(f"the release train does not run on {event_name or 'this'} events")
 
 
@@ -157,17 +208,19 @@ def outputs(found: Route) -> dict[str, str]:
     """The route job's outputs: one line each, nothing from the event but validated ids."""
     if found.kind not in KINDS:
         raise ValueError(f"unknown route {found.kind!r}")
-    return {"route": found.kind, "fix_poll": "true" if found.fix_poll else "false", "version": found.version,
+    workflow: str = found.workflow if found.workflow in (PUBLISH_WORKFLOW, BUMP_WORKFLOW) \
+        or WORKFLOW_NAME.fullmatch(found.workflow) else ""
+    return {"route": found.kind, "check": "true" if found.check else "false", "version": found.version,
             "sha": found.sha, "pr": str(found.pr) if found.pr else "", "head_sha": found.head_sha,
-            "run_id": str(found.run_id) if found.run_id else ""}
+            "run_id": str(found.run_id) if found.run_id else "", "workflow": workflow}
 
 
 def summary(found: Route, node: str) -> str:
     """The route job's step summary line, naming the caller's node when it is a plain name."""
     where: str = f" ({node})" if NODE.fullmatch(node) else ""
-    poll: str = " (and the fix-train poll)" if found.fix_poll else ""
+    check: str = " (and the release check)" if found.check else ""
     notice: str = ". " + found.notice.replace("`", "'") if found.notice else ""
-    return f"Release train route{where}: {found.kind}{poll}{notice}"
+    return f"Release train route{where}: {found.kind}{check}{notice}"
 
 
 def event_payload(path: str) -> dict[str, Any]:

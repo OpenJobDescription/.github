@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from unittest import TestCase, main as unittest_main
 
-from rt_helpers import WORKFLOWS, Workflow, _body, _children, _scalar
+from rt_helpers import WORKFLOWS, Workflow, _body, _children, _expression, _scalar
 
 GH = Workflow((WORKFLOWS / "ojd_release_train.yml").read_text())
 
@@ -27,8 +27,8 @@ class TestWorkflow(TestCase):
         expected: dict[str, dict[str, str] | str] = {
             "route": {"contents": "read", "pull-requests": "read"},
             "plan": {"contents": "read", "pull-requests": "read"},
-            "write": rw, "open-pr": "{}", "release-bump": {"actions": "write", "pull-requests": "read"},
-            "dispatch": "{}"}
+            "write": rw, "open-pr": "{}", "check-release": {"contents": "read"},
+            "release-bump": {"actions": "write", "pull-requests": "read"}, "dispatch": "{}", "notify": "{}"}
         self.assertEqual(GH.jobs(), list(expected))
         for job, want in expected.items():
             with self.subTest(job=job):
@@ -56,7 +56,8 @@ class TestWorkflow(TestCase):
             ("secrets.pr_token", {"open-pr"}, {"write": "secrets.pr_token != '' "}),
             ("secrets.dispatch_token_openjd", {"dispatch"}, {}),
             ("secrets.dispatch_token_aws_deadline", {"dispatch"}, {}),
-            ("secrets.role_arn", {"fix", "fix-poll"}, {"route": "secrets.role_arn != '' "})]
+            ("secrets.slack_webhook ", {"notify"}, {}),
+            ("secrets.slack_webhook_action", {"notify"}, {})]
         for secret, holders, checks in cases:
             for job in GH.jobs():
                 with self.subTest(secret=secret, job=job):
@@ -74,6 +75,39 @@ class TestWorkflow(TestCase):
                                  f"python3 workflow-tooling/.github/scripts/release_train.py {command}")
                 for forbidden in ("github.token", "aws-actions/", "pip install", "vars.", "role_arn", "id-token"):
                     self.assertNotIn(forbidden, body)
+
+    def test_no_agent_fix_path_and_no_aws(self) -> None:
+        self.assertEqual([j for j in GH.jobs() if j.startswith("fix")], [])
+        for forbidden in ("id-token", "aws-actions/", "role_arn", "gateway", "wait_minutes", "aws_region",
+                          "RELEASE_TRAIN_WEEKLY"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, GH.text)
+
+    def test_a_release_needs_the_release_check(self) -> None:
+        job = GH.job("release-bump")
+        self.assertIn("check-release", _scalar(job["needs"]))
+        self.assertIn("needs.check-release.outputs.should_release == 'true'", _expression(_scalar(job["if"])))
+        check = _expression(_scalar(GH.job("check-release")["if"]))
+        # The bump PR's merge, a release dispatch, and a schedule or check dispatch whose bump had nothing to do.
+        self.assertIn("needs.route.outputs.route == 'release'", check)
+        self.assertIn("needs.route.outputs.check == 'true' && needs.plan.outputs.status == 'noop'", check)
+        self.assertIn("RT_CHECK", _children(GH.step("route", "Route the event")["env"]))
+        self.assertIn("check", GH.inputs())
+
+    def test_every_notification_is_best_effort_and_one_job_posts_them(self) -> None:
+        job = GH.job("notify")
+        self.assertIn("always()", _expression(_scalar(job["if"])))
+        posts = [s for s in GH.steps("notify") if "run" in s and "rt_notify.py" in _scalar(s["run"])]
+        events: set[str] = set()
+        for step in posts:
+            with self.subTest(step=_scalar(step["name"])):
+                self.assertEqual(_scalar(step["continue-on-error"]), "true")
+                self.assertIn("timeout-minutes", step)
+                self.assertEqual(_scalar(step["run"]).strip(), "python3 workflow-tooling/.github/scripts/rt_notify.py")
+                events.add(_scalar(_children(step["env"])["RT_EVENT"]))
+        self.assertEqual(events, {"release_pr_opened", "bump_pr_opened", "released", "bump_ci_failed",
+                                  "new_model_on_pypi", "workflow_error"})
+        self.assertIn("failure", _expression(_scalar(GH.step("notify", "Notify: workflow error")["if"])))
 
 
 if __name__ == "__main__":

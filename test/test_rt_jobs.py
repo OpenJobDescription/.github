@@ -131,6 +131,22 @@ class TestOpenPr(TestCase):
         self.assertNotIn("tok-123", out.getvalue())
 
 
+    def test_the_opened_pr_is_an_output_for_the_notify_job(self) -> None:
+        for name, d, api, want in (
+                ("reopened", doc(), Api(), "pr_number=12\npr_action=reopen\n"),
+                ("created", doc(action="create", number=0, title="t"), Api({}, open_prs=[]),
+                 "pr_number=40\npr_action=create\n")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                out.write_text("")
+                with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "RT_OPEN_PR_DOC": json.dumps(d),
+                                                  "RT_PR_TOKEN": "tok", "GITHUB_OUTPUT": str(out),
+                                                  "GITHUB_STEP_SUMMARY": ""}), \
+                        mock.patch.object(rt, "github_api", lambda token, base="": api), \
+                        mock.patch.object(rt.time, "sleep", lambda s: None), mock.patch("builtins.print"):
+                    self.assertEqual(rt.run_open_pr(), 0)
+                self.assertEqual(out.read_text(), want)
+
 class Origin(TestCase):
     """A bare origin with mainline and the train's bot/rt-bump on top of it."""
 

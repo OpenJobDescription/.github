@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 #
-# The release train's script (ojd_release_train.yml). Normal releases run in GitHub Actions only; AWS is asked
-# only when a bump PR's CI fails, and then only to run the train's fix agent (the gateway's fix phase). Each command
-# is one job of that workflow (see the workflow for which job holds which credential):
+# The release train's script (ojd_release_train.yml). The train runs in GitHub Actions only. Each command is one job
+# of that workflow (see the workflow for which job holds which credential):
 #
 #   route               what the event runs (rt_route.py), as job outputs
 #   plan                a bump commit as a git bundle artifact (rt_plan.py; the only command that needs a
@@ -11,14 +10,14 @@
 #   write               the bundle, checked, pushed to its bot branch with the lease the plan saw; the open PR
 #                       retitled; a doc for open-pr
 #   open-pr             the only code that sees the PR token: opens the PR, or closes and reopens it, so its CI runs
-#                       on its own. Never for a PR the fix agent or a person has touched.
+#                       on its own. Never for a PR a person (or an agent) has touched.
 #   release-bump        the repository's own Release: Bump (GITHUB_TOKEN)
 #   dispatch-children   the only code that sees the dispatch tokens: release_train.yml of each dispatch_repos
 #                       repository after a release
 #
 # Nothing here checks out or executes repository code: a bundle is fetched into a bare repository and only
 # inspected with git plumbing. A token reaches git only through the environment of the one fetch or push that
-# needs it, and no token, ID token or presigned URL is ever printed.
+# needs it, and no token is ever printed.
 from __future__ import annotations
 
 import base64
@@ -47,8 +46,8 @@ SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 ACTION_ID = re.compile(r"[A-Za-z0-9|_-]{1,200}")
 # The only labels the train asks for, with how they are created when missing.
-LABELS = {"agent-modified": ("d93f0b", "Contains commits written by the release train's fix agent; needs human review"),
-          "needs-human": ("b60205", "The release train's fix agent could not finish; a person must complete this PR")}
+LABELS = {"agent-modified": ("d93f0b", "Contains commits an agent wrote; needs human review"),
+          "needs-human": ("b60205", "A person must complete this PR")}
 DISPATCHABLE = frozenset({"release_bump.yml"})
 # Release: Bump's one input (the repositories' release_bump.yml).
 BUMP_INPUTS: dict[str, frozenset[str]] = {"force_version_bump": frozenset({"", "patch", "minor", "major"})}
@@ -410,7 +409,7 @@ def execute(actions: list[Any], ctx: Context) -> list[dict[str, Any]]:
     return results
 
 
-# -- GitHub and AWS ---------------------------------------------------------------
+# -- GitHub -----------------------------------------------------------------------
 
 
 def github_api(token: str, base: str = "https://api.github.com") -> Callable[..., Any]:
@@ -450,7 +449,7 @@ def write_output(name: str, value: str) -> None:
 
 
 def _compact(value: Any) -> str:
-    # ensure_ascii: one line of plain ASCII whatever the gateway's strings hold.
+    # ensure_ascii: one line of plain ASCII whatever the strings hold.
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
 
 
@@ -537,7 +536,7 @@ def _int(value: Any) -> bool:
 
 
 def agent_refusal(pr: dict[str, Any], commits: list[dict[str, Any]]) -> str:
-    """Why a bot PR is no longer the train's own (it must not get the PR token, nor the fix agent), or ""."""
+    """Why a bot PR is no longer the train's own (it must not get the PR token), or ""."""
     labels: set[str] = {str(label.get("name", "")) for label in pr.get("labels") or [] if isinstance(label, dict)}
     for label in ("agent-modified", "needs-human"):
         if label in labels:
@@ -548,7 +547,7 @@ def agent_refusal(pr: dict[str, Any], commits: list[dict[str, Any]]) -> str:
         sha: str = str(c.get("sha", ""))[:12]
         message: str = str((c.get("commit") or {}).get("message", ""))
         if AGENT_TRAILER.search(message):
-            return f"commit {sha} carries an Agent-Session trailer (the fix agent wrote it)"
+            return f"commit {sha} carries an Agent-Session trailer (an agent wrote it)"
         login: str = str((c.get("author") or {}).get("login", ""))
         if login != BOT_LOGIN:
             return f"commit {sha} is not the train's (author {login or 'unknown'})"
@@ -677,6 +676,9 @@ def run_open_pr() -> int:
     except (Refused, ApiError, KeyError, TypeError, ValueError, OSError) as e:
         print(f"::error::{type(e).__name__}: {e}"[:1000])
         return 1
+    # The notify job's bump_pr_opened post: which PR, and whether it is new or updated.
+    write_output("pr_number", str(out["number"]))
+    write_output("pr_action", str(out["action"]))
     verb: str = "Opened" if out["action"] == "create" else "Closed and reopened"
     _summary_line(f"{verb} PR #{out['number']} ({doc['head']}) so its CI runs: {out['url']}")
     return 0
@@ -937,9 +939,8 @@ def run_route() -> int:
         found = rt_route.route(
             os.environ.get("GITHUB_EVENT_NAME", ""), rt_route.event_payload(os.environ.get("GITHUB_EVENT_PATH", "")),
             repo=repo, default_branch=default_branch, ref=os.environ.get("GITHUB_REF", ""),
-            mode=os.environ.get("RT_MODE", ""), schedule=os.environ.get("RT_SCHEDULE", ""),
-            release_input=os.environ.get("RT_RELEASE", ""),
-            ci_workflow=os.environ.get("RT_CI_WORKFLOW", ""), has_role=os.environ.get("RT_HAS_ROLE", "") == "true",
+            mode=os.environ.get("RT_MODE", ""), release_input=os.environ.get("RT_RELEASE", ""),
+            check_input=os.environ.get("RT_CHECK", ""), ci_workflow=os.environ.get("RT_CI_WORKFLOW", ""),
             api=api, release_branch=os.environ.get("RT_RELEASE_BRANCH", ""))
     except (ApiError, OSError, KeyError, TypeError, ValueError) as e:
         print(f"::error::route: {type(e).__name__}: {e}"[:1000])
