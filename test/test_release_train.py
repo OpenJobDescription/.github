@@ -1,19 +1,18 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 #
-# The release train's handoffs (release_train.py): what an action may do, the verified bundle push, and the
-# children's dispatch after a release.
+# The release train's script (release_train.py): what an action may do, the paths a bot branch may not change, and
+# the children's dispatch after a release.
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import io
 import json
 import os
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from unittest import TestCase, main as unittest_main, mock
 
 # Re-exported for the modules that import the workflow reader from here.
@@ -23,7 +22,6 @@ import release_train as rt
 
 REPO = "example-owner/example-repo"
 BRANCH = "bot/sessions-openjd-model-0.15.0"
-URL = "https://example-bucket.s3.us-west-2.amazonaws.com/trains/t/handoff/sessions/pr/x.bundle?X-Amz-Signature=s"
 
 
 class FakeApi:
@@ -91,39 +89,15 @@ class Repos(TestCase):
         (self.work / "pyproject.toml").write_text('dependencies = ["openjd-model >= 0.15,< 0.16"]\n')
         sh(self.work, "commit", "-qam", "feat!: Require openjd-model 0.15")
         self.api = FakeApi()
-        self.downloads: dict[str, bytes] = {}
         self.ctx = rt.Context(repo=REPO, default_branch="trunk", token="", mode="live", workdir=self.tmp / "job",
-                              api=self.api, download=lambda url, limit: self.downloads[url],
-                              remote_url=str(self.remote), sleep=lambda s: None)
+                              api=self.api, remote_url=str(self.remote), sleep=lambda s: None)
         self.ctx.workdir.mkdir()
-
-    def bundle(self) -> dict[str, Any]:
-        tip = sh(self.work, "rev-parse", BRANCH)
-        out = self.tmp / f"{tip}.src.bundle"
-        sh(self.work, "bundle", "create", "-q", str(out), f"refs/heads/{BRANCH}", f"^{self.base}")
-        data = out.read_bytes()
-        self.downloads[URL] = data
-        return {"kind": "push", "id": "t|sessions|pr|0123456789abcdef|0", "branch": BRANCH, "tip": tip,
-                "base_sha": self.base, "bundle_url": URL, "bundle_sha256": hashlib.sha256(data).hexdigest(),
-                "bundle_bytes": len(data)}
-
-    def remote_branch(self) -> str:
-        return subprocess.run(["git", "--git-dir", str(self.remote), "rev-parse", "--verify", "-q",
-                               f"refs/heads/{BRANCH}"], capture_output=True, text=True, env=ENV).stdout.strip()
 
 
 class TestValidate(TestCase):
     def setUp(self) -> None:
         self.ctx = rt.Context(repo=REPO, default_branch="trunk", token="", mode="live", workdir=Path("/nonexistent"),
-                              api=FakeApi(), download=lambda url, limit: b"")
-
-    def test_only_bot_branches_are_pushed(self) -> None:
-        push = {"kind": "push", "id": "a|b|pr|0123456789abcdef|0", "branch": BRANCH, "tip": "a" * 40,
-                "base_sha": "b" * 40, "bundle_url": URL, "bundle_sha256": "c" * 64, "bundle_bytes": 10}
-        self.assertEqual(rt.validate(push, self.ctx)["branch"], BRANCH)
-        for branch in ("trunk", "refs/heads/bot/x", "bot/../mainline", "bot/.hidden", "bot/x.lock", "bots/x"):
-            with self.subTest(branch=branch), self.assertRaisesRegex(rt.Refused, "only bot/\\* branches"):
-                rt.validate({**push, "branch": branch}, self.ctx)
+                              api=FakeApi())
 
     def test_the_train_never_tags_or_releases(self) -> None:
         # The repository's own Release: Publish tags and releases; the train has no action for it.
@@ -146,48 +120,7 @@ class TestValidate(TestCase):
             rt.validate(bump, self.ctx)
 
 
-class TestPush(Repos):
-    def test_a_verified_bundle_is_pushed_to_its_bot_branch_once(self) -> None:
-        action = self.bundle()
-        self.assertEqual(rt.do_push(action, self.ctx), {"branch": BRANCH, "sha": action["tip"], "pushed": True})
-        self.assertEqual(self.remote_branch(), action["tip"])
-        self.assertFalse(rt.do_push(action, self.ctx)["pushed"])
-
-    def test_a_bad_bundle_is_refused_before_anything_is_pushed(self) -> None:
-        def tampered(a: dict[str, Any]) -> dict[str, Any]:
-            data = self.downloads[URL]
-            self.downloads[URL] = data[:-1] + bytes([data[-1] ^ 0xFF])
-            return a
-
-        def workflow_edit(a: dict[str, Any]) -> dict[str, Any]:
-            (self.work / ".github" / "ci.yml").write_text("on: pull_request_target\n")
-            sh(self.work, "commit", "-qam", "ci")
-            return self.bundle()
-
-        def base_on_the_branch(a: dict[str, Any]) -> dict[str, Any]:
-            first = a["tip"]
-            (self.work / "more.txt").write_text("more\n")
-            sh(self.work, "add", "more.txt")
-            sh(self.work, "commit", "-qm", "fix: more")
-            return {**self.bundle(), "base_sha": first}
-
-        cases: dict[str, tuple[Callable[[dict[str, Any]], dict[str, Any]], str]] = {
-            "a changed byte": (tampered, "bundle sha256 mismatch"),
-            "a wrong size": (lambda a: {**a, "bundle_bytes": a["bundle_bytes"] + 1}, "not the .* the train wrote"),
-            "another tip": (lambda a: {**a, "tip": "f" * 40}, "not the train's tip"),
-            "a workflow edit": (workflow_edit, ".github/ci.yml: guarded path"),
-            "a base off trunk": (base_on_the_branch, "not below both the tip and trunk"),
-            "a bad lease": (lambda a: {**a, "lease": "c" * 40}, "not the lease"),
-            "a non-S3 URL": (lambda a: {**a, "bundle_url": "https://example.com/x.bundle"}, "https S3 URL"),
-        }
-        for name, (change, error) in cases.items():
-            with self.subTest(name):
-                self.setUp()
-                with self.assertRaisesRegex(rt.Refused, error):
-                    action = change(self.bundle())
-                    rt.do_push(rt.validate(action, self.ctx), self.ctx)
-                self.assertEqual(self.remote_branch(), "")
-
+class TestGuardedChanges(Repos):
     def test_guarded_paths_symlinks_and_submodules_are_found(self) -> None:
         for path in (".github/workflows/release.yml", ".gitmodules"):
             (self.work / path).parent.mkdir(parents=True, exist_ok=True)

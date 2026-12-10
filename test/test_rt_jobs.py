@@ -168,7 +168,7 @@ class Origin(TestCase):
     def ctx(self, api: Any, data: bytes = b"") -> rt.Context:
         (self.tmp / "wd").mkdir(exist_ok=True)
         return rt.Context(repo=REPO, default_branch="mainline", token="", mode="live", workdir=self.tmp / "wd",
-                          api=api, download=lambda u, n: data, remote_url=str(self.origin))
+                          api=api, remote_url=str(self.origin))
 
     def remote(self) -> str:
         return sh(self.origin, "rev-parse", "--verify", "-q", "refs/heads/bot/rt-bump")
@@ -195,6 +195,23 @@ class TestWrite(Origin):
             rt.write(self.plan(tip, data), data, self.ctx(Api()), True)
         self.assertEqual(sh(self.origin, "branch", "--list", "bot/*"), "")
 
+
+    def test_a_bad_bundle_is_refused_before_anything_is_pushed(self) -> None:
+        commit(self.work, {"pyproject.toml": "y\n"}, "feat!: Require openjd-model 0.19", bot=True)
+        tip, data = self.bundle()
+        changed: bytes = data[:-1] + bytes([data[-1] ^ 0xFF])
+        cases: list[tuple[str, dict[str, Any], bytes, str]] = [
+            ("a changed byte", {}, changed, "bundle sha256 mismatch"),
+            ("a wrong size", {"bundle_bytes": len(data) + 1}, data, "not the .* the train wrote"),
+            ("another tip", {"tip": "f" * 40}, data, "not the plan's tip"),
+            ("a base off mainline", {"base_sha": tip}, data, "not below both the tip and mainline"),
+            ("a moved branch", {"lease": "c" * 40}, data, "changed since the plan read it"),
+        ]
+        for name, fields, sent, error in cases:
+            with self.subTest(name), self.assertRaisesRegex(rt.Refused, error):
+                plan = self.plan(fields.pop("tip", tip), data, **fields)
+                rt.write(plan, sent, self.ctx(Api()), True)
+            self.assertEqual(sh(self.origin, "branch", "--list", "bot/*"), "")
 
 class TestReleaseBump(TestCase):
     """release-bump: the repository's own Release: Bump, live only, unless its PR is already open."""

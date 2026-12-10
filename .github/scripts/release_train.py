@@ -36,7 +36,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-KINDS = frozenset({"push", "open_or_update_pr", "pr_status", "comment", "dispatch_workflow"})
+# The actions the train validates before it performs them (validate()).
+KINDS = frozenset({"comment", "dispatch_workflow"})
 # The modes a caller's RELEASE_TRAIN_MODE may name; any other value fails the run before anything is asked.
 MODES = frozenset({"live"})
 # A bot branch: path components of safe characters, none starting with "." or ending in ".lock".
@@ -45,9 +46,6 @@ RELEASE_TAG = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 ACTION_ID = re.compile(r"[A-Za-z0-9|_-]{1,200}")
-# The only labels the train asks for, with how they are created when missing.
-LABELS = {"agent-modified": ("d93f0b", "Contains commits an agent wrote; needs human review"),
-          "needs-human": ("b60205", "A person must complete this PR")}
 DISPATCHABLE = frozenset({"release_bump.yml"})
 # Release: Bump's one input (the repositories' release_bump.yml).
 BUMP_INPUTS: dict[str, frozenset[str]] = {"force_version_bump": frozenset({"", "patch", "minor", "major"})}
@@ -89,7 +87,6 @@ class Context:
     mode: str
     workdir: Path
     api: Callable[..., Any]
-    download: Callable[[str, int], bytes]
     remote_url: str = ""
     sleep: Callable[[float], None] = time.sleep
     pushed: dict[str, str] = field(default_factory=dict)
@@ -118,20 +115,6 @@ def _str(action: dict[str, Any], key: str, limit: int = 1000) -> str:
     return value
 
 
-def _sha(action: dict[str, Any], key: str) -> str:
-    value: str = _str(action, key, 40)
-    if not SHA.fullmatch(value):
-        raise Refused(f"{action.get('kind')}: {key} must be a 40-hex commit id")
-    return value
-
-
-def _bot(action: dict[str, Any]) -> str:
-    branch: str = _str(action, "branch", 200)
-    if not BOT_BRANCH.fullmatch(branch) or ".." in branch or branch.endswith("."):
-        raise Refused(f"{action.get('kind')}: refusing branch {branch!r}: only bot/* branches are written")
-    return branch
-
-
 def _number(action: dict[str, Any]) -> int:
     value: Any = action.get("number")
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
@@ -148,38 +131,7 @@ def validate(action: Any, ctx: Context) -> dict[str, Any]:
         raise Refused(f"unknown action kind {kind!r}")
     if not isinstance(action.get("id"), str) or not ACTION_ID.fullmatch(action["id"]):
         raise Refused(f"{kind}: bad action id")
-    if kind == "push":
-        _bot(action)
-        _sha(action, "tip")
-        _sha(action, "base_sha")
-        url: str = _str(action, "bundle_url", 4096)
-        host: str = urllib.parse.urlsplit(url).hostname or ""
-        if not url.startswith("https://") or not (host.endswith(".amazonaws.com") and ".s3" in f".{host}"):
-            raise Refused("push: the bundle URL must be an https S3 URL")
-        if not SHA256.fullmatch(_str(action, "bundle_sha256", 64)):
-            raise Refused("push: bundle_sha256 must be 64 hex characters")
-        if "lease" in action:
-            _sha(action, "lease")
-        size: Any = action.get("bundle_bytes")
-        if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_BUNDLE_BYTES:
-            raise Refused(f"push: bundle_bytes must be between 1 and {MAX_BUNDLE_BYTES}")
-    elif kind == "open_or_update_pr":
-        _bot(action)
-        if _str(action, "base", 200) != ctx.default_branch:
-            raise Refused(f"open_or_update_pr: base must be the default branch {ctx.default_branch}, "
-                          f"not {action['base']!r}")
-        title: str = _str(action, "title", MAX_TITLE)
-        if not title.strip() or "\n" in title:
-            raise Refused("open_or_update_pr: the title must be one non-empty line")
-        _str(action, "body", MAX_BODY)
-        labels: Any = action.get("labels", [])
-        if not isinstance(labels, list) or any(label not in LABELS for label in labels):
-            raise Refused(f"open_or_update_pr: labels must be among {sorted(LABELS)}")
-    elif kind == "pr_status":
-        _number(action)
-        _bot(action)
-        _sha(action, "tip")
-    elif kind == "comment":
+    if kind == "comment":
         _number(action)
         _str(action, "body", MAX_BODY)
     elif kind == "dispatch_workflow":
@@ -198,10 +150,10 @@ def validate(action: Any, ctx: Context) -> dict[str, Any]:
 
 def verify_bundle(data: bytes, size: int, sha256: str) -> None:
     if len(data) != size:
-        raise Refused(f"push: the bundle has {len(data)} bytes, not the {size} the train wrote")
+        raise Refused(f"write: the bundle has {len(data)} bytes, not the {size} the train wrote")
     actual: str = hashlib.sha256(data).hexdigest()
     if actual != sha256:
-        raise Refused(f"push: bundle sha256 mismatch ({actual[:12]}, expected {sha256[:12]})")
+        raise Refused(f"write: bundle sha256 mismatch ({actual[:12]}, expected {sha256[:12]})")
 
 
 # -- git --------------------------------------------------------------------------
@@ -245,8 +197,8 @@ def guarded_changes(git_dir: Path, base: str, tip: str) -> list[str]:
 def ensure_clone(ctx: Context) -> str:
     """A bare repository holding the default branch's full history; returns its current tip on the remote.
 
-    One job can wait an hour across several handoffs while people merge the train's PRs, so the branch is
-    fetched again on every call (incrementally, into the same repository); only the init is done once."""
+    The branch is fetched again on every call (incrementally, into the same repository); only the init is done
+    once."""
     tracking: str = f"refs/remotes/origin/{ctx.default_branch}"
     if not ctx._cloned:
         subprocess.run(["git", "init", "--bare", "--quiet", str(ctx.git_dir)], env=_git_env(), check=True,
@@ -269,105 +221,10 @@ def _remote_head(ctx: Context, ref: str) -> str:
 # -- actions ----------------------------------------------------------------------
 
 
-def do_push(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
-    branch: str = action["branch"]
-    tip: str = action["tip"]
-    base: str = action["base_sha"]
-    default_tip: str = ensure_clone(ctx)
-    data: bytes = ctx.download(action["bundle_url"], int(action["bundle_bytes"]))
-    verify_bundle(data, int(action["bundle_bytes"]), action["bundle_sha256"])
-    bundle: Path = ctx.workdir / f"{tip}.bundle"
-    bundle.write_bytes(data)
-    git(ctx.git_dir, "bundle", "verify", "--quiet", str(bundle))
-    incoming: str = "refs/rt/incoming"
-    git(ctx.git_dir, "fetch", "--quiet", "--no-tags", str(bundle), f"+refs/heads/{branch}:{incoming}")
-    got: str = git(ctx.git_dir, "rev-parse", "--verify", f"{incoming}^{{commit}}").stdout.strip()
-    if got != tip:
-        raise Refused(f"push: the bundle's {branch} is {got[:12]}, not the train's tip {tip[:12]}")
-    if not _ancestor(ctx, base, tip) or not _ancestor(ctx, base, default_tip):
-        raise Refused(f"push: the base {base[:12]} is not below both the tip and {ctx.default_branch}")
-    problems: list[str] = guarded_changes(ctx.git_dir, base, tip)
-    if problems:
-        raise Refused(f"push: refusing {branch}: {'; '.join(problems)}")
-    lease: str = str(action.get("lease") or "")
-    ref: str = f"refs/heads/{branch}"
-    remote: str = _remote_head(ctx, ref)
-    pushed: bool = remote != tip
-    if pushed and lease and remote != lease:
-        # A fix train's commits sit on the bump it gated (the lease): a branch rebuilt since is not replaced.
-        raise Refused(f"push: {branch} is at {remote[:12] or '(absent)'}, not the lease {lease[:12]}")
-    if pushed:
-        # Exact lease on what the branch holds now (absent, or an earlier train's push): nothing else is replaced.
-        git(ctx.git_dir, "push", "--porcelain", "--no-verify", "--no-follow-tags", f"--force-with-lease={ref}:{remote}",
-            ctx.remote_url, f"{tip}:{ref}", token=ctx.token)
-    ctx.pushed[branch] = tip
-    return {"branch": branch, "sha": tip, "pushed": pushed}
-
-
-def _pr_out(pr: dict[str, Any]) -> dict[str, Any]:
-    merged: bool = bool(pr.get("merged") or pr.get("merged_at"))
-    return {"number": int(pr["number"]), "url": str(pr["html_url"]),
-            "state": "merged" if merged else str(pr.get("state", "")), "merged": merged,
-            "merge_sha": str(pr.get("merge_commit_sha") or "") if merged else "",
-            "head_sha": str(pr["head"]["sha"]), "base": str(pr["base"]["ref"]),
-            "labels": [str(label["name"]) for label in pr.get("labels", [])]}
-
-
 def _own_bot_pr(pr: dict[str, Any], ctx: Context) -> None:
     head: dict[str, Any] = pr.get("head") or {}
     if (head.get("repo") or {}).get("full_name") != ctx.repo or not BOT_BRANCH.fullmatch(str(head.get("ref", ""))):
         raise Refused(f"PR #{pr.get('number')} is not a bot/* PR of {ctx.repo}")
-
-
-def _ensure_label(name: str, ctx: Context) -> None:
-    try:
-        ctx.api("GET", f"/repos/{ctx.repo}/labels/{urllib.parse.quote(name)}")
-    except ApiError as e:
-        if e.status != 404:
-            raise
-        color, description = LABELS[name]
-        try:
-            ctx.api("POST", f"/repos/{ctx.repo}/labels", {"name": name, "color": color, "description": description})
-        except ApiError as again:
-            if again.status != 422:  # created meanwhile
-                raise
-
-
-def do_open_or_update_pr(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
-    branch: str = action["branch"]
-    query: str = urllib.parse.urlencode({"head": f"{ctx.owner}:{branch}", "state": "open"})
-    found: list[dict[str, Any]] = ctx.api("GET", f"/repos/{ctx.repo}/pulls?{query}")
-    fields: dict[str, Any] = {"title": action["title"], "body": action["body"]}
-    if found:
-        pr: dict[str, Any] = found[0]
-        if pr["base"]["ref"] != action["base"]:
-            raise Refused(f"open PR #{pr['number']} targets {pr['base']['ref']}, not {action['base']}")
-        pr = ctx.api("PATCH", f"/repos/{ctx.repo}/pulls/{pr['number']}", fields)
-    else:
-        pr = ctx.api("POST", f"/repos/{ctx.repo}/pulls", {**fields, "head": branch, "base": action["base"]})
-    _own_bot_pr(pr, ctx)
-    labels: list[str] = list(action.get("labels", []))
-    if labels:
-        for label in labels:
-            _ensure_label(label, ctx)
-        ctx.api("POST", f"/repos/{ctx.repo}/issues/{pr['number']}/labels", {"labels": labels})
-    # GitHub reports a pushed head with a delay; the train records the PR only at the head it pushed.
-    want: str = ctx.pushed.get(branch, "")
-    waited: float = 0.0
-    while True:
-        pr = ctx.api("GET", f"/repos/{ctx.repo}/pulls/{pr['number']}")
-        if not want or pr["head"]["sha"] == want or waited >= HEAD_WAIT_S:
-            return _pr_out(pr)
-        ctx.sleep(5.0)
-        waited += 5.0
-
-
-def do_pr_status(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
-    pr: dict[str, Any] = ctx.api("GET", f"/repos/{ctx.repo}/pulls/{action['number']}")
-    _own_bot_pr(pr, ctx)
-    if pr["head"]["ref"] != action["branch"]:
-        raise Refused(f"PR #{action['number']} is from {pr['head']['ref']}, not {action['branch']}")
-    return _pr_out(pr)
 
 
 def do_comment(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
@@ -384,29 +241,6 @@ def do_dispatch_workflow(action: dict[str, Any], ctx: Context) -> dict[str, Any]
     ctx.api("POST", f"/repos/{ctx.repo}/actions/workflows/{action['workflow']}/dispatches",
             {"ref": action["ref"], "inputs": dict(action.get("inputs", {}))})
     return {"workflow": action["workflow"], "ref": action["ref"], "dispatched": True}
-
-
-HANDLERS: dict[str, Callable[[dict[str, Any], Context], dict[str, Any]]] = {
-    "push": do_push, "open_or_update_pr": do_open_or_update_pr, "pr_status": do_pr_status, "comment": do_comment,
-    "dispatch_workflow": do_dispatch_workflow}
-
-
-def execute(actions: list[Any], ctx: Context) -> list[dict[str, Any]]:
-    """Run the actions in order; after a failure, the rest of that action's request is skipped."""
-    results: list[dict[str, Any]] = []
-    failed: set[str] = set()
-    for raw in actions:
-        group: str = str(raw.get("id", "")).rsplit("|", 1)[0] if isinstance(raw, dict) else ""
-        if group in failed:
-            continue
-        try:
-            action: dict[str, Any] = validate(raw, ctx)
-            results.append({"id": action["id"], "ok": True, "outputs": HANDLERS[action["kind"]](action, ctx)})
-        except (Refused, ApiError, OSError, subprocess.SubprocessError, KeyError, ValueError) as e:
-            failed.add(group)
-            results.append({"id": str(raw.get("id", "")) if isinstance(raw, dict) else "", "ok": False,
-                            "error": f"{type(e).__name__}: {e}"[:1000]})
-    return results
 
 
 # -- GitHub -----------------------------------------------------------------------
@@ -429,12 +263,6 @@ def github_api(token: str, base: str = "https://api.github.com") -> Callable[...
         return json.loads(text) if text else None
 
     return call
-
-
-def download(url: str, limit: int) -> bytes:
-    with urllib.request.urlopen(url, timeout=60) as resp:  # noqa: S310 - an https S3 URL (validate())
-        data: bytes = resp.read(limit + 1)
-    return data
 
 
 def write_output(name: str, value: str) -> None:
@@ -849,7 +677,7 @@ def run_write() -> int:
     default_branch: str = str(api("GET", f"/repos/{repo}")["default_branch"])
     with tempfile.TemporaryDirectory(prefix="release-train-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
         ctx: Context = Context(repo=repo, default_branch=default_branch, token=token, mode=os.environ.get("RT_MODE", ""),
-                               workdir=Path(tmp), api=api, download=download)
+                               workdir=Path(tmp), api=api)
         try:
             doc: dict[str, Any] | None = write(plan, data, ctx, os.environ.get("RT_HAS_PR_TOKEN", "") == "true")
         except (Refused, ApiError, OSError, subprocess.SubprocessError, KeyError, ValueError) as e:
@@ -905,7 +733,7 @@ def run_release_bump() -> int:
         # An unreadable repository or PR list fails the job with the API's answer, and dispatches nothing.
         default_branch: str = str(api("GET", f"/repos/{repo}")["default_branch"])
         ctx: Context = Context(repo=repo, default_branch=default_branch, token="", mode=os.environ.get("RT_MODE", ""),
-                               workdir=Path("."), api=api, download=download)
+                               workdir=Path("."), api=api)
         open_prs: Any = api("GET", f"/repos/{repo}/pulls?state=open&per_page=100")
         # Only this repository's own bump/* branch: a fork's PR from a branch of that name holds nothing.
         pending: list[str] = [str(p["head"]["ref"]) for p in open_prs if str(p["head"]["ref"]).startswith("bump/")
