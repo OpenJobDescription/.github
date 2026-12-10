@@ -5,7 +5,7 @@
 # requirements-release.txt (semantic-release) before it runs this.
 #
 #   NEXT=$(semantic-release version --print-tag)
-#   should_release = not (tag NEXT exists and is an ancestor of HEAD)
+#   should_release = tag NEXT does not exist (an error when it exists but is not an ancestor of HEAD)
 #
 # With nothing releasable since the last release, semantic-release prints that release's own tag, which HEAD
 # contains. A semantic-release failure fails the job (the notify job reports it) rather than releasing or skipping.
@@ -27,7 +27,7 @@ Runner = Callable[[Path], tuple[int, str, str]]
 
 
 class CheckReleaseError(Exception):
-    """semantic-release could not say what the next release is."""
+    """semantic-release could not say what the next release is, or its tag is not on this branch."""
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -58,8 +58,13 @@ def check_release(repo: Path, runner: Runner = semantic_release) -> tuple[str, b
     ancestor = _git(repo, "merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD")
     if ancestor.returncode not in (0, 1):
         raise CheckReleaseError(f"git merge-base failed: {ancestor.stderr.strip()[-300:]}")
-    # Released when HEAD already contains the tag; a tag off this branch does not release HEAD's changes.
-    return tag, ancestor.returncode != 0
+    if ancestor.returncode == 1:
+        # A tag off this branch (a release from another branch, or a moved tag): releasing would reuse the tag and
+        # skipping could hide HEAD's changes, so fail closed and let the notify job report it.
+        branch: str = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "HEAD"
+        raise CheckReleaseError(f"tag {tag} exists but is not an ancestor of {branch}; resolve the tag by hand")
+    # Released: HEAD already contains the tag.
+    return tag, False
 
 
 def _output(name: str, value: str) -> None:

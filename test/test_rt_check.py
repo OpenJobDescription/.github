@@ -43,14 +43,26 @@ class TestCheckRelease(Repo):
         commit(self.repo, {"a": "2\n"}, "docs: two")
         self.assertEqual(rt_check.check_release(self.repo, fake_psr("0.1.0")), ("0.1.0", False))
 
-    def test_a_tag_that_exists_off_the_branch_is_releasable(self) -> None:
-        # The tag names a commit HEAD does not contain (a release from another branch): HEAD's changes are not in it.
+    def test_a_tag_that_exists_off_the_branch_raises(self) -> None:
+        # The tag names a commit HEAD does not contain (a release from another branch): releasing would reuse the
+        # tag, so the gate fails closed and the run reports the error instead of releasing or skipping.
         sh(self.repo, "switch", "--quiet", "-c", "side")
         commit(self.repo, {"b": "1\n"}, "fix: side")
         sh(self.repo, "tag", "0.2.0")
         sh(self.repo, "switch", "--quiet", "mainline")
         commit(self.repo, {"a": "2\n"}, "fix: main")
-        self.assertEqual(rt_check.check_release(self.repo, fake_psr("0.2.0")), ("0.2.0", True))
+        with self.assertRaisesRegex(rt_check.CheckReleaseError, r"tag 0\.2\.0 .*not an ancestor of mainline"):
+            rt_check.check_release(self.repo, fake_psr("0.2.0"))
+
+    def test_a_v_prefixed_tag_is_checked_like_any_other(self) -> None:
+        sh(self.repo, "tag", "v0.1.0")
+        self.assertEqual(rt_check.check_release(self.repo, fake_psr("v0.1.0\n")), ("v0.1.0", False))
+        commit(self.repo, {"a": "2\n"}, "fix: two")
+        self.assertEqual(rt_check.check_release(self.repo, fake_psr("v0.1.1\n")), ("v0.1.1", True))
+
+    def test_a_repository_with_no_tags_is_releasable(self) -> None:
+        sh(self.repo, "tag", "--delete", "0.1.0")
+        self.assertEqual(rt_check.check_release(self.repo, fake_psr("0.1.0\n")), ("0.1.0", True))
 
     def test_a_failing_semantic_release_raises(self) -> None:
         with self.assertRaisesRegex(rt_check.CheckReleaseError, r"semantic-release exited 1"):

@@ -725,7 +725,8 @@ def run_dispatch_children() -> int:
 
 
 def run_release_bump() -> int:
-    """Live mode: the repository's own Release: Bump on the default branch (GITHUB_TOKEN), unless its PR is open."""
+    """Live mode: the repository's own Release: Bump on the default branch (GITHUB_TOKEN), unless its PR is open or
+    a run of it is queued or in progress."""
     repo: str = os.environ["GITHUB_REPOSITORY"]
     api: Callable[..., Any] = github_api(os.environ["GITHUB_TOKEN"],
                                          os.environ.get("GITHUB_API_URL", "https://api.github.com"))
@@ -741,6 +742,12 @@ def run_release_bump() -> int:
         if pending:
             _summary_line(f"Release: Bump's PR {pending[0]} is open; no second release.")
             return 0
+        # A Release: Bump run still queued or running has not opened its PR yet; a second dispatch would race it.
+        for status in ("queued", "in_progress"):
+            runs: Any = api("GET", f"/repos/{repo}/actions/workflows/release_bump.yml/runs?status={status}&per_page=1")
+            if int(runs.get("total_count", 0)):
+                _summary_line(f"A Release: Bump run is {status.replace('_', ' ')}; no second release.")
+                return 0
         action: dict[str, Any] = validate({"kind": "dispatch_workflow", "id": "release-bump",
                                            "workflow": "release_bump.yml", "ref": default_branch, "inputs": {}}, ctx)
         do_dispatch_workflow(action, ctx)

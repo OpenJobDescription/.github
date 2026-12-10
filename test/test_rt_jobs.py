@@ -40,12 +40,15 @@ class Api:
 
     def __init__(self, prs: dict[int, dict[str, Any]] | None = None, commits: list[dict[str, Any]] | None = None,
                  head_repo: str = REPO, origin: Path | None = None,
-                 open_prs: list[dict[str, Any]] | None = None) -> None:
+                 open_prs: list[dict[str, Any]] | None = None,
+                 active_runs: dict[str, int] | None = None) -> None:
         self.prs = prs if prs is not None else {12: open_pr_state()}
         self.commits = commits if commits is not None else [bot_commit()]
         self.head_repo = head_repo
         self.origin = origin
         self.open_prs = open_prs
+        # Release: Bump's runs by status (queued, in_progress); none unless given.
+        self.active_runs = active_runs or {}
         self.calls: list[tuple[str, str, Any]] = []
         self.comments: list[str] = []
         self.labelled_at: list[str] = []
@@ -83,6 +86,10 @@ class Api:
         if method == "POST" and rest == "/issues/12/labels":
             self.labelled_at.append(sh(self.origin, "rev-parse", "refs/heads/bot/rt-bump") if self.origin else "")
             return []
+        runs: str = "/actions/workflows/release_bump.yml/runs?status="
+        if method == "GET" and rest.startswith(runs):
+            count: int = self.active_runs.get(rest[len(runs):].split("&")[0], 0)
+            return {"total_count": count, "workflow_runs": [{"id": n} for n in range(count)]}
         if method == "POST" and rest.endswith("/dispatches"):
             return None
         raise AssertionError((method, path))
@@ -214,10 +221,11 @@ class TestWrite(Origin):
             self.assertEqual(sh(self.origin, "branch", "--list", "bot/*"), "")
 
 class TestReleaseBump(TestCase):
-    """release-bump: the repository's own Release: Bump, live only, unless its PR is already open."""
+    """release-bump: the repository's own Release: Bump, live only, unless its PR is open or a run of it is under way."""
 
-    def run_it(self, open_prs: list[dict[str, Any]], mode: str = "live") -> tuple[int, list[tuple[str, str, Any]]]:
-        api = Api(open_prs=open_prs)
+    def run_it(self, open_prs: list[dict[str, Any]], mode: str = "live",
+               active_runs: dict[str, int] | None = None) -> tuple[int, list[tuple[str, str, Any]]]:
+        api = Api(open_prs=open_prs, active_runs=active_runs)
         with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "GITHUB_TOKEN": "t", "RT_MODE": mode,
                                           "GITHUB_STEP_SUMMARY": ""}), \
                 mock.patch.object(rt, "github_api", lambda token, base="": api), mock.patch("builtins.print"):
@@ -234,6 +242,12 @@ class TestReleaseBump(TestCase):
                                       ("not live", [], "staging", (1, []))):
             with self.subTest(name):
                 self.assertEqual(self.run_it(prs, mode), want)
+
+    def test_it_dispatches_nothing_while_a_release_bump_run_is_queued_or_in_progress(self) -> None:
+        # Release: Bump opens its PR only when it finishes, so a run still going is a release already under way.
+        for status in ("queued", "in_progress"):
+            with self.subTest(status):
+                self.assertEqual(self.run_it([], active_runs={status: 1}), (0, []))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@
 #   route -> plan (read) --bundle--> write (GITHUB_TOKEN push to bot/rt-bump) --doc--> open-pr (PR token) -> CI runs
 #   bump PR merged --push--> route -> check-release -> release-bump (the repository's own Release: Bump opens the
 #                                                      release PR)
-#   weekly schedule --> route -> plan; nothing to bump --> check-release -> release-bump when releasable
+#   weekly schedule --> route -> plan; nothing to bump, or waiting on a parent --> check-release -> release-bump
+#                                                      when releasable
 #   Release: Publish succeeded --workflow_run--> route -> dispatch (tokens) of the downstream repositories
 #   notify (webhook) posts what happened to Slack: release PR opened, bump PR opened, released, bump CI failed, a
 #   new openjd-model on PyPI, and any failure
@@ -26,7 +27,8 @@
 #                                              commit
 #   check-release contents read                the caller's own semantic-release (requirements-release.txt) says
 #                                              whether what is merged is releasable; no secrets
-#   release-bump actions write, PRs read       the repository's own Release: Bump, unless its PR is open
+#   release-bump actions write, PRs read       the repository's own Release: Bump, unless its PR is open or a run
+#                                              of it is queued or in progress
 #   dispatch   no permissions; dispatch tokens release_train.yml of each dispatch_repos repository
 #   notify     no permissions; Slack webhooks  neutral event fields only (rt_notify.py); never fails the run
 # The secret-holding jobs (open-pr, dispatch, notify) run nothing but the commit-pinned checkout of this workflow's
@@ -39,7 +41,9 @@
 # workflow_dispatch with boolean inputs release and check, forwarded as the release and check inputs. Use
 # concurrency group release-train with cancel-in-progress false, so runs wait for each other instead of racing on
 # bot/rt-bump; a second release in the same week is skipped while Release: Bump's bump/X.Y.Z PR is open, and
-# check-release finds nothing to release once its tag is on the default branch. For example:
+# check-release finds nothing to release once its tag is on the default branch. The caller's requirements-release.txt
+# must pin python-semantic-release 9.2.2 or later, the first with `semantic-release version --print-tag`, and its
+# release branch match must include the default branch. For example:
 #   on:
 #     schedule: [{cron: "17 15 * * 1"}]
 #     workflow_dispatch: {inputs: {release: {type: boolean, default: false}, check: {type: boolean, default: false}}}
@@ -348,12 +352,15 @@ jobs:
   # The CheckRelease gate: the bump PR's merge, a release dispatch, and a schedule (or check dispatch) whose bump had
   # nothing to do release only what the repository's own semantic-release would. No secrets: the job runs the
   # caller's release tooling on the caller's default branch with read access only.
+  # A plan that is waiting (a parent's release is still pending) checks too: the parent holds back only the bump, not
+  # the repository's own merged commits that week. A plan problem fails the plan job, so notify posts workflow_error.
   check-release:
     name: Check for a release
     needs: [route, plan]
     if: >-
       ${{ !cancelled() && inputs.mode == 'live' && (needs.route.outputs.route == 'release' ||
-      (needs.route.outputs.route == 'bump' && needs.route.outputs.check == 'true' && needs.plan.outputs.status == 'noop')) }}
+      (needs.route.outputs.route == 'bump' && needs.route.outputs.check == 'true' &&
+      (needs.plan.outputs.status == 'noop' || needs.plan.outputs.status == 'waiting'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

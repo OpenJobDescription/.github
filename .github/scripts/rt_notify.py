@@ -43,6 +43,8 @@ PYPI_POLL_S: float = 30.0
 _USER_AGENT: str = "openjd-release-train (+https://github.com/OpenJobDescription)"
 
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+# Keep in sync with release_train.RELEASE_TAG, the release tags rt_route.py routes: a version that one accepts and
+# this one refuses is a release posted without its version.
 VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
 NUMBER = re.compile(r"[1-9][0-9]{0,11}")
 SERVER = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?")

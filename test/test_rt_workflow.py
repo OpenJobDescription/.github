@@ -90,9 +90,17 @@ class TestWorkflow(TestCase):
         check = _expression(_scalar(GH.job("check-release")["if"]))
         # The bump PR's merge, a release dispatch, and a schedule or check dispatch whose bump had nothing to do.
         self.assertIn("needs.route.outputs.route == 'release'", check)
-        self.assertIn("needs.route.outputs.check == 'true' && needs.plan.outputs.status == 'noop'", check)
+        self.assertIn("needs.route.outputs.check == 'true' && (needs.plan.outputs.status == 'noop'", check)
         self.assertIn("RT_CHECK", _children(GH.step("route", "Route the event")["env"]))
         self.assertIn("check", GH.inputs())
+
+    def test_a_waiting_bump_still_checks_the_repositorys_own_commits(self) -> None:
+        # A parent's pending release (plan status waiting) must not hold back what this repository merged itself; a
+        # plan problem fails the plan job, so notify posts workflow_error and check-release does not run.
+        check = _expression(_scalar(GH.job("check-release")["if"]))
+        self.assertIn("(needs.plan.outputs.status == 'noop' || needs.plan.outputs.status == 'waiting')", check)
+        self.assertNotIn("'problem'", check)
+        self.assertNotIn("'write'", check)
 
     def test_every_notification_is_best_effort_and_one_job_posts_them(self) -> None:
         job = GH.job("notify")
