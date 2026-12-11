@@ -14,7 +14,8 @@
 # rt_bump.py, rt_pins.py, rt_check.py and rt_notify.py.
 #
 # Isolation, one job per credential (step-level secret scoping is no boundary: a job's steps share its filesystem):
-#   route      contents/pull-requests read     reads the event and the API; decides what runs
+#   route      contents/pull-requests/actions  reads the event and the API (a failed CI run's jobs too); decides
+#              read                            what runs
 #   plan       contents/pull-requests read     installs a Python dependency (packaging, hash-pinned) and runs a tool
 #                                              on the caller's code (cargo update for Cargo.lock); it checks out the
 #                                              default branch without credentials and writes a git bundle artifact,
@@ -130,6 +131,7 @@ jobs:
     permissions:
       contents: read # the pushed commit's PR and the release tags
       pull-requests: read # the bump PR behind a CI run
+      actions: read # the failed CI run's jobs (a runner-only failure is not posted)
     outputs:
       route: ${{ steps.route.outputs.route }}
       check: ${{ steps.route.outputs.check }}
@@ -263,6 +265,9 @@ jobs:
     outputs:
       open_pr: ${{ steps.write.outputs.open_pr }}
       open_pr_flag: ${{ steps.write.outputs.open_pr_flag }}
+      # Set only when this job opened or updated the PR itself (no PR token); open-pr then does not run.
+      pr_number: ${{ steps.write.outputs.pr_number }}
+      pr_action: ${{ steps.write.outputs.pr_action }}
     steps:
       - name: Check the release-train script's source
         env:
@@ -536,14 +541,17 @@ jobs:
           RT_SLACK_WEBHOOK_ACTION: ${{ secrets.slack_webhook_action }}
         run: python3 workflow-tooling/.github/scripts/rt_notify.py
 
+      # Once per PR: open-pr's when the PR token opened it, else the write job's when it opened the PR with
+      # GITHUB_TOKEN (no PR token; its CI waits for a maintainer). The two never both run for one bump.
       - name: "Notify: bump PR opened"
-        if: ${{ needs.open-pr.outputs.pr_number != '' }}
+        if: ${{ needs.open-pr.outputs.pr_number != '' || needs.write.outputs.pr_number != '' }}
         continue-on-error: true
         timeout-minutes: 2
         env:
           RT_EVENT: bump_pr_opened
-          RT_PR: ${{ needs.open-pr.outputs.pr_number }}
-          RT_PR_ACTION: ${{ needs.open-pr.outputs.pr_action }}
+          RT_PR: ${{ needs.open-pr.outputs.pr_number || needs.write.outputs.pr_number }}
+          RT_PR_ACTION: ${{ needs.open-pr.outputs.pr_action || needs.write.outputs.pr_action }}
+          RT_PR_DEFAULT_TOKEN: ${{ needs.open-pr.outputs.pr_number == '' && needs.write.outputs.pr_number != '' }}
           RT_SLACK_WEBHOOK: ${{ secrets.slack_webhook }}
           RT_SLACK_WEBHOOK_ACTION: ${{ secrets.slack_webhook_action }}
         run: python3 workflow-tooling/.github/scripts/rt_notify.py

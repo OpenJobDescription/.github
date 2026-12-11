@@ -32,6 +32,8 @@ class Api:
         self.calls.append(path)
         if path not in self.responses:
             raise rt.ApiError(404, f"GET {path}: Not Found")
+        if isinstance(self.responses[path], Exception):
+            raise self.responses[path]
         return self.responses[path]
 
 
@@ -73,11 +75,28 @@ def bumped(prs: list[dict[str, Any]] | None = None, **fields: Any) -> tuple[str,
         RELEASE_PRS: [release_pr()] if prs is None else prs}
 
 
+JOBS = f"/repos/{REPO}/actions/runs/991/jobs?filter=latest&per_page=100"
+
+
+def job(conclusion: str, steps: int = 3, runner: str = "GitHub Actions 7") -> dict[str, Any]:
+    return {"name": "test", "conclusion": conclusion, "runner_name": runner,
+            "steps": [{"name": f"s{n}", "conclusion": "success"} for n in range(steps)]}
+
+
+# A macOS job no runner picked up ("The job was not acquired by Runner of type hosted"): failure, no steps, no runner.
+NOT_ACQUIRED = job("failure", steps=0, runner="")
+
+
+def jobs(*found: dict[str, Any]) -> dict[str, Any]:
+    return {JOBS: {"total_count": len(found), "jobs": list(found)}}
+
+
 def ci(api: dict[str, Any] | None = None, **fields: Any) -> tuple[str, dict[str, Any], dict[str, Any]]:
     run = {"name": "Code Quality", "conclusion": "failure", "event": "pull_request", "id": 991, "run_attempt": 1,
            "head_branch": "bot/rt-bump", "head_sha": HEAD, "head_repository": {"full_name": REPO},
            "pull_requests": [{"number": 12}]}
-    return "workflow_run", {"workflow_run": {**run, **fields}}, {**BUMP_PR, **(api or {})}
+    return "workflow_run", {"workflow_run": {**run, **fields}}, {
+        **BUMP_PR, **jobs(job("success"), job("failure")), **(api or {})}
 
 
 def route(event_name: str, event: dict[str, Any], api: Api, **kw: Any) -> rt_route.Route:
@@ -128,6 +147,17 @@ CASES: list[tuple[str, tuple[str, dict[str, Any], dict[str, Any]], dict[str, Any
     ("a closed bump PR", ci({f"/repos/{REPO}/pulls/12": bump_pr(state="closed")}), {}, "none", True),
     ("a moved head", ci({f"/repos/{REPO}/pulls/12": bump_pr(
         head={"ref": "bot/rt-bump", "sha": "f" * 40, "repo": {"full_name": REPO}})}), {}, "none", True),
+    ("only a job no runner picked up failed", ci(jobs(job("success"), NOT_ACQUIRED, job("cancelled"))), {}, "none",
+     True),
+    ("only runner-side conclusions", ci(jobs(job("startup_failure", 0, ""), job("cancelled", 1))), {}, "none", True),
+    ("a failure with no runner name", ci(jobs(job("failure", steps=2, runner=""))), {}, "none", True),
+    ("a real failure beside a runner failure", ci(jobs(NOT_ACQUIRED, job("failure"), job("cancelled"))), {},
+     "ci-failed", True),
+    ("a timed-out job with steps", ci(jobs(job("timed_out"))), {}, "ci-failed", True),
+    ("a malformed jobs answer", ci({JOBS: None}), {}, "ci-failed", True),
+    ("a failed run with no failed job", ci(jobs(job("success"), job("skipped", 0, ""))), {}, "ci-failed", True),
+    ("the jobs cannot be read", ci({JOBS: rt.ApiError(403, "Forbidden")}), {}, "ci-failed", True),
+    ("more jobs than one page", ci({JOBS: {"total_count": 150, "jobs": [NOT_ACQUIRED]}}), {}, "ci-failed", True),
 ]
 
 
@@ -166,6 +196,12 @@ class TestRoute(TestCase):
                          {**empty, "route": "error", "run_id": "77", "workflow": "Release: Publish"})
         got = route(*publish()[:2], Api(TAGS))
         self.assertEqual((got.version, got.sha), ("0.19.0", SHA))
+
+    def test_a_runner_only_failure_says_why_it_is_not_posted(self) -> None:
+        got = route(*ci()[:2], Api(ci(jobs(NOT_ACQUIRED, job("cancelled")))[2]))
+        self.assertEqual(got.kind, "none")
+        self.assertIn("runner", got.notice)
+        self.assertIn("PR #12", got.notice)
 
     def test_the_fix_route_is_gone(self) -> None:
         self.assertEqual(rt_route.KINDS, frozenset({"bump", "release", "publish", "release-pr-opened", "ci-failed",

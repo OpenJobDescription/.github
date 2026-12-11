@@ -53,36 +53,48 @@ def notify(values: dict[str, str], opener: Opener) -> tuple[int, str]:
 
 class TestPayload(TestCase):
     def test_each_event_sends_its_neutral_fields(self) -> None:
-        base = {"repo": REPO, "version": "", "status": "", "reason": "", "link": ""}
+        base = {"repo": REPO, "version": "", "status": "", "reason": "", "link": "", "action": ""}
         cases: list[tuple[dict[str, str], dict[str, str]]] = [
             (env("release_pr_opened", RT_PR="31", RT_VERSION="0.19.0"),
-             {**base, "event": "release_pr_opened", "title": f"{REPO} release PR ready to approve",
+             {**base, "event": "release_pr_opened", "title": f"📦 {REPO} release PR ready to approve",
               "version": "0.19.0", "status": "awaiting approval", "reason": "Release: Bump opened release PR #31",
               "link": f"https://github.com/{REPO}/pull/31"}),
             (env("bump_pr_opened", RT_PR="12", RT_PR_ACTION="create"),
-             {**base, "event": "bump_pr_opened", "title": f"{REPO} bump PR ready to approve",
+             {**base, "event": "bump_pr_opened", "title": f"⬆️ {REPO} bump PR ready to approve",
               "status": "awaiting approval", "reason": "the release train opened bump PR #12",
               "link": f"https://github.com/{REPO}/pull/12"}),
             (env("bump_pr_opened", RT_PR="12", RT_PR_ACTION="reopen"),
-             {**base, "event": "bump_pr_opened", "title": f"{REPO} bump PR ready to approve",
+             {**base, "event": "bump_pr_opened", "title": f"⬆️ {REPO} bump PR ready to approve",
               "status": "awaiting approval", "reason": "the release train updated bump PR #12",
               "link": f"https://github.com/{REPO}/pull/12"}),
+            # No PR token: the write job opened (or updated) the PR with GITHUB_TOKEN, so its CI waits for a maintainer.
+            (env("bump_pr_opened", RT_PR="40", RT_PR_ACTION="create", RT_PR_DEFAULT_TOKEN="true"),
+             {**base, "event": "bump_pr_opened", "title": f"⬆️ {REPO} bump PR ready to approve",
+              "status": "awaiting approval",
+              "reason": "the release train opened bump PR #40 with the default token; CI needs Approve and run",
+              "link": f"https://github.com/{REPO}/pull/40"}),
+            (env("bump_pr_opened", RT_PR="40", RT_PR_ACTION="update", RT_PR_DEFAULT_TOKEN="true"),
+             {**base, "event": "bump_pr_opened", "title": f"⬆️ {REPO} bump PR ready to approve",
+              "status": "awaiting approval",
+              "reason": "the release train updated bump PR #40 with the default token; CI needs Approve and run",
+              "link": f"https://github.com/{REPO}/pull/40"}),
             (env("released", RT_VERSION="0.19.0"),
-             {**base, "event": "released", "title": "Released openjd-sessions-for-python 0.19.0", "version": "0.19.0",
+             {**base, "event": "released", "title": "🚀 Released openjd-sessions-for-python 0.19.0", "version": "0.19.0",
               "status": "released", "reason": "Release: Publish succeeded",
               "link": f"https://github.com/{REPO}/releases/tag/0.19.0"}),
             (env("bump_ci_failed", RT_PR="12", RT_WORKFLOW="Code Quality"),
-             {**base, "event": "bump_ci_failed", "title": f"{REPO} bump PR broke CI", "status": "CI failed",
-              "reason": "Code Quality failed on bump PR #12", "link": f"https://github.com/{REPO}/pull/12"}),
+             {**base, "event": "bump_ci_failed", "title": f"🛠️ {REPO} bump PR broke CI", "status": "CI failed",
+              "reason": "Code Quality failed on bump PR #12", "action": "fix openjd-sessions-for-python 12", "link": f"https://github.com/{REPO}/pull/12"}),
             (env("workflow_error", RT_RUN_ID="991", RT_WORKFLOW="Release: Publish"),
-             {**base, "event": "workflow_error", "title": f"{REPO}: Release: Publish failed", "status": "failed",
+             {**base, "event": "workflow_error", "title": f"🚨 {REPO}: Release: Publish failed", "status": "failed",
               "reason": "Release: Publish failed", "link": f"https://github.com/{REPO}/actions/runs/991"}),
             (env("workflow_error", RT_RUN_ID="992"),
-             {**base, "event": "workflow_error", "title": f"{REPO}: Release train failed", "status": "failed",
+             {**base, "event": "workflow_error", "title": f"🚨 {REPO}: Release train failed", "status": "failed",
               "reason": "Release train failed", "link": f"https://github.com/{REPO}/actions/runs/992"}),
         ]
         for values, want in cases:
-            with self.subTest(event=values["RT_EVENT"], extra=values.get("RT_PR_ACTION", "")):
+            with self.subTest(event=values["RT_EVENT"], extra=values.get("RT_PR_ACTION", ""),
+                              default_token=values.get("RT_PR_DEFAULT_TOKEN", "")):
                 opener = Opener()
                 self.assertEqual(notify(values, opener)[0], 0)
                 self.assertEqual([(url, body) for url, body, _ in opener.sent], [(HOOK, want)])
@@ -91,9 +103,9 @@ class TestPayload(TestCase):
         model = "OpenJobDescription/openjd-model-for-python"
         base = env("new_model_on_pypi", GITHUB_REPOSITORY=model, RT_VERSION="0.15.0")
         want = {"event": "new_model_on_pypi", "repo": model, "version": "0.15.0", "reason": "openjd-model 0.15.0",
-                "link": "https://pypi.org/project/openjd-model/0.15.0/"}
-        for found, title, status in ((True, "openjd-model 0.15.0 is on PyPI", "on PyPI"),
-                                     (False, "openjd-model 0.15.0 is not yet on PyPI", "not yet on PyPI")):
+                "link": "https://pypi.org/project/openjd-model/0.15.0/", "action": "import openjd-model 0.15.0"}
+        for found, title, status in ((True, "📥 openjd-model 0.15.0 is on PyPI", "on PyPI"),
+                                     (False, "📥 openjd-model 0.15.0 is not yet on PyPI", "not yet on PyPI")):
             with self.subTest(found=found), mock.patch.object(rt_notify, "on_pypi", return_value=found):
                 opener = Opener()
                 notify(base, opener)
@@ -103,11 +115,18 @@ class TestPayload(TestCase):
         opener = Opener()
         notify(env("released", RT_VERSION="0.19.0", GITHUB_REPOSITORY="someone/openjd-sessions-for-python",
                    GITHUB_REPOSITORY_OWNER="someone"), opener)
-        self.assertEqual(opener.sent[0][1]["title"], "[fork test] Released openjd-sessions-for-python 0.19.0")
+        self.assertEqual(opener.sent[0][1]["title"], "[fork test] 🚀 Released openjd-sessions-for-python 0.19.0")
         opener = Opener()
         notify(env("released", RT_VERSION="0.19.0", GITHUB_REPOSITORY="aws-deadline/deadline-cloud-worker-agent",
                    GITHUB_REPOSITORY_OWNER="aws-deadline"), opener)
-        self.assertEqual(opener.sent[0][1]["title"], "Released deadline-cloud-worker-agent 0.19.0")
+        self.assertEqual(opener.sent[0][1]["title"], "🚀 Released deadline-cloud-worker-agent 0.19.0")
+        # The action names the repository without its owner, on a fork too.
+        opener = Opener()
+        notify(env("bump_ci_failed", RT_PR="40", GITHUB_REPOSITORY="someone/openjd-sessions-for-python",
+                   GITHUB_REPOSITORY_OWNER="someone"), opener)
+        self.assertEqual((opener.sent[0][1]["title"], opener.sent[0][1]["action"]),
+                         ("[fork test] 🛠️ someone/openjd-sessions-for-python bump PR broke CI",
+                          "fix openjd-sessions-for-python 40"))
 
     def test_the_action_webhook_takes_only_the_action_events(self) -> None:
         for event, extra, want in (("bump_ci_failed", {"RT_PR": "12"}, ACTION_HOOK),

@@ -4,14 +4,15 @@
 # openjd-rs release) can run it from a checkout of this repository too.
 #
 # It posts neutral event data, plain string fields, to a Slack Workflow webhook:
-#   {event, title, repo, version, status, reason, link}
-# where event is one of EVENTS. What a person should do about an event lives in the Slack workflow's message
+#   {event, title, repo, version, status, reason, link, action}
+# where event is one of EVENTS, the title starts with the event's EMOJI, and action is the short command a person
+# runs for an ACTION_EVENTS event ("fix <repo> <pr>", "import openjd-model <version>"), empty for the others. What a person should do about an event lives in the Slack workflow's message
 # template, not here. Every input comes from the environment and is validated before anything is sent:
-#   RT_EVENT, RT_VERSION, RT_PR, RT_PR_ACTION, RT_RUN_ID, RT_WORKFLOW, GITHUB_REPOSITORY, GITHUB_REPOSITORY_OWNER,
-#   GITHUB_SERVER_URL
+#   RT_EVENT, RT_VERSION, RT_PR, RT_PR_ACTION, RT_PR_DEFAULT_TOKEN, RT_RUN_ID, RT_WORKFLOW, GITHUB_REPOSITORY,
+#   GITHUB_REPOSITORY_OWNER, GITHUB_SERVER_URL
 #   RT_SLACK_WEBHOOK          the webhook (the caller's SLACK_WEBHOOK_URL secret)
 #   RT_SLACK_WEBHOOK_ACTION   optional webhook for ACTION_EVENTS (the caller's SLACK_WEBHOOK_URL_ACTION secret)
-# A run outside the upstream organizations (a fork) prefixes the title with "[fork test]".
+# A run outside the upstream organizations (a fork) prefixes the title with "[fork test]", before the emoji.
 #
 # A notification never fails the train: every outcome, a failed post or a malformed field included, exits 0 with a
 # one-line note. The webhook URL is never printed, and no exception text that could hold it is printed either.
@@ -27,10 +28,14 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-__all__ = ["EVENTS", "ACTION_EVENTS", "NotifyInputError", "payload", "webhook_for", "send", "on_pypi", "main"]
+__all__ = ["EVENTS", "ACTION_EVENTS", "EMOJI", "NotifyInputError", "payload", "webhook_for", "send", "on_pypi", "main"]
 
 EVENTS: frozenset[str] = frozenset({"release_pr_opened", "bump_pr_opened", "released", "bump_ci_failed",
                                     "new_model_on_pypi", "workflow_error"})
+# Each event's title prefix, so a channel of them scans at a glance.
+EMOJI: dict[str, str] = {"release_pr_opened": "\U0001F4E6", "bump_pr_opened": "\u2B06\uFE0F",
+                         "released": "\U0001F680", "bump_ci_failed": "\U0001F6E0\uFE0F",
+                         "new_model_on_pypi": "\U0001F4E5", "workflow_error": "\U0001F6A8"}
 # The events someone has to act on; they go to RT_SLACK_WEBHOOK_ACTION when it is set.
 ACTION_EVENTS: frozenset[str] = frozenset({"bump_ci_failed", "new_model_on_pypi"})
 # GitHub owners are case-insensitive. A run of any other owner is a fork test.
@@ -86,32 +91,39 @@ def payload(env: dict[str, str], found_on_pypi: bool | None = None) -> dict[str,
     status: str
     reason: str
     link: str
+    action: str = ""
     if event == "release_pr_opened":
         title, status, reason, link = (f"{repo} release PR ready to approve", "awaiting approval",
                                        f"Release: Bump opened release PR #{pr}", pr_link)
     elif event == "bump_pr_opened":
-        verb: str = "updated" if env.get("RT_PR_ACTION", "") == "reopen" else "opened"
-        title, status, reason, link = (f"{repo} bump PR ready to approve", "awaiting approval",
-                                       f"the release train {verb} bump PR #{pr}", pr_link)
+        verb: str = "updated" if env.get("RT_PR_ACTION", "") in ("reopen", "update") else "opened"
+        reason = f"the release train {verb} bump PR #{pr}"
+        # Without a PR token the write job opened the PR with GITHUB_TOKEN, whose events start no workflows.
+        if env.get("RT_PR_DEFAULT_TOKEN", "") == "true":
+            reason += " with the default token; CI needs Approve and run"
+        title, status, link = f"{repo} bump PR ready to approve", "awaiting approval", pr_link
     elif event == "released":
         title, status, reason, link = (f"Released {package} {version}", "released", "Release: Publish succeeded",
                                        f"{server}/{repo}/releases/tag/{version}")
     elif event == "bump_ci_failed":
         title, status, reason, link = (f"{repo} bump PR broke CI", "CI failed",
                                        f"{workflow or 'CI'} failed on bump PR #{pr}", pr_link)
+        action = f"fix {package} {pr}"
     elif event == "new_model_on_pypi":
         status = "on PyPI" if found_on_pypi else "not yet on PyPI"
         title, reason, link = (f"{MODEL_PACKAGE} {version} is {status}", f"{MODEL_PACKAGE} {version}",
                                f"https://pypi.org/project/{MODEL_PACKAGE}/{version}/")
+        action = f"import {MODEL_PACKAGE} {version}"
     else:
         failed: str = workflow or "Release train"
         title, status, reason, link = (f"{repo}: {failed} failed", "failed", f"{failed} failed",
                                        f"{server}/{repo}/actions/runs/{run_id}")
+    title = f"{EMOJI[event]} {title}"
     owner: str = env.get("GITHUB_REPOSITORY_OWNER", "") or repo.split("/", 1)[0]
     if owner.lower() not in UPSTREAM_OWNERS:
         title = FORK_PREFIX + title
     return {"event": event, "title": title, "repo": repo, "version": version, "status": status, "reason": reason,
-            "link": link}
+            "link": link, "action": action}
 
 
 def webhook_for(event: str, env: dict[str, str]) -> str:

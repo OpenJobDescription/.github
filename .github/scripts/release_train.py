@@ -90,6 +90,8 @@ class Context:
     remote_url: str = ""
     sleep: Callable[[float], None] = time.sleep
     pushed: dict[str, str] = field(default_factory=dict)
+    # The PR the write job itself opened or updated (no PR token): {"number", "action"}, for the notify job.
+    opened: dict[str, Any] = field(default_factory=dict)
     _cloned: bool = False
 
     def __post_init__(self) -> None:
@@ -632,6 +634,7 @@ def write(plan: dict[str, Any], data: bytes, ctx: Context, has_pr_token: bool) -
         doc.update(action="reopen", number=number, title="", body="")
         if has_pr_token:
             return doc
+        ctx.opened = {"number": number, "action": "update"}
         print(f"::notice::PR #{number} was updated; no PR token is configured, so a maintainer starts its CI.")
         return None
     if has_pr_token:
@@ -639,6 +642,7 @@ def write(plan: dict[str, Any], data: bytes, ctx: Context, has_pr_token: bool) -
     made: dict[str, Any] = ctx.api("POST", f"/repos/{ctx.repo}/pulls", {
         "title": plan["title"], "body": plan["body"], "head": branch, "base": ctx.default_branch})
     _own_bot_pr(made, ctx)
+    ctx.opened = {"number": int(made["number"]), "action": "create"}
     print(f"::notice::Opened PR #{made['number']} with GITHUB_TOKEN (no PR token is configured): a maintainer "
           "starts its CI.")
     return None
@@ -685,6 +689,10 @@ def run_write() -> int:
             return 1
     write_output("open_pr_flag", "true" if doc else "false")
     write_output("open_pr", _compact(doc) if doc else "")
+    # The notify job's bump_pr_opened post for a PR this job opened or updated itself (open-pr then does not run).
+    if ctx.opened:
+        write_output("pr_number", str(ctx.opened["number"]))
+        write_output("pr_action", str(ctx.opened["action"]))
     if plan["action"] != "comment":
         _summary_line(f"Pushed {plan['branch']} at {plan['tip'][:12]} ({plan['title']}).")
     return 0

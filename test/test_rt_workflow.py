@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from unittest import TestCase, main as unittest_main
 
-from rt_helpers import WORKFLOWS, Workflow, _body, _children, _expression, _scalar
+from rt_helpers import WORKFLOWS, Workflow, _body, _children, _expression, _scalar, simulate
 
 GH = Workflow((WORKFLOWS / "ojd_release_train.yml").read_text())
 
@@ -25,7 +25,7 @@ class TestWorkflow(TestCase):
         self.assertEqual(_scalar(GH.top["permissions"]), "{}")
         rw: dict[str, str] = {"contents": "write", "pull-requests": "write"}
         expected: dict[str, dict[str, str] | str] = {
-            "route": {"contents": "read", "pull-requests": "read"},
+            "route": {"contents": "read", "pull-requests": "read", "actions": "read"},
             "plan": {"contents": "read", "pull-requests": "read"},
             "write": rw, "open-pr": "{}", "check-release": {"contents": "read"},
             "release-bump": {"actions": "write", "pull-requests": "read"}, "dispatch": "{}", "notify": "{}"}
@@ -116,6 +116,37 @@ class TestWorkflow(TestCase):
         self.assertEqual(events, {"release_pr_opened", "bump_pr_opened", "released", "bump_ci_failed",
                                   "new_model_on_pypi", "workflow_error"})
         self.assertIn("failure", _expression(_scalar(GH.step("notify", "Notify: workflow error")["if"])))
+
+
+# A bump the plan wrote: the token path (open-pr opens the PR) and the no-token path (write opens it with
+# GITHUB_TOKEN and open-pr is skipped).
+BUMP: dict[str, dict[str, str]] = {"route": {"route": "bump", "check": "false"},
+                                   "plan": {"status": "write", "kind": "bump"}}
+
+
+class TestJobGraph(TestCase):
+    def test_a_bump_pr_opened_with_the_pr_token_is_posted_once(self) -> None:
+        results, posts = simulate(GH, {"mode": "live"}, {
+            **BUMP, "write": {"open_pr": "{}", "open_pr_flag": "true"},
+            "open-pr": {"pr_number": "41", "pr_action": "create"}})
+        self.assertEqual((results["write"], results["open-pr"]), ("success", "success"))
+        self.assertEqual([(p["RT_EVENT"], p["RT_PR"], p["RT_PR_ACTION"], p["RT_PR_DEFAULT_TOKEN"]) for p in posts],
+                         [("bump_pr_opened", "41", "create", "false")])
+
+    def test_a_bump_pr_opened_without_a_pr_token_is_posted_once(self) -> None:
+        for action in ("create", "update"):
+            with self.subTest(action):
+                results, posts = simulate(GH, {"mode": "live"}, {
+                    **BUMP, "write": {"open_pr": "", "open_pr_flag": "false", "pr_number": "40",
+                                      "pr_action": action}})
+                self.assertEqual((results["write"], results["open-pr"]), ("success", "skipped"))
+                self.assertEqual(
+                    [(p["RT_EVENT"], p["RT_PR"], p["RT_PR_ACTION"], p["RT_PR_DEFAULT_TOKEN"]) for p in posts],
+                    [("bump_pr_opened", "40", action, "true")])
+
+    def test_a_bump_that_opened_no_pr_posts_nothing(self) -> None:
+        _, posts = simulate(GH, {"mode": "live"}, {**BUMP, "write": {"open_pr": "", "open_pr_flag": "false"}})
+        self.assertEqual(posts, [])
 
 
 if __name__ == "__main__":

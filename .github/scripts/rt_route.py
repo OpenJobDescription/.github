@@ -13,7 +13,8 @@
 #   workflow_run "Release: Bump"    a success of this repository's own release_bump.yml with its bump/X.Y.Z PR open:
 #                                   release-pr-opened; its failure: error
 #   workflow_run <ci_workflow>      the first attempt of a failed pull_request run of this repository's own open
-#                                   bot/rt-bump PR at the PR's current head: ci-failed (a person fixes the PR)
+#                                   bot/rt-bump PR at the PR's current head: ci-failed (a person fixes the PR),
+#                                   unless only the runners failed (no job failed in its own steps): none
 #   anything else                   none, with a notice saying why
 #
 # Nothing here is read from a PR's content: a workflow_run's fields are compared, never executed or checked out, and a
@@ -45,6 +46,13 @@ KINDS = frozenset({"bump", "release", "publish", "release-pr-opened", "ci-failed
 NODE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 # The caller's ci_workflow name, carried to the notify job only when it is this plain.
 WORKFLOW_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._-]{0,99}")
+
+
+# A CI job's conclusion: failed in its steps (when it ran any), the runner's doing (no step decided it), or not a
+# failure at all.
+FAILED_CONCLUSIONS = frozenset({"failure", "timed_out"})
+RUNNER_CONCLUSIONS = frozenset({"cancelled", "startup_failure"})
+PASSED_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 
 
 @dataclass(frozen=True)
@@ -147,6 +155,33 @@ def _release_pr_opened(run: dict[str, Any], repo: str, default_branch: str, api:
     return _none(f"{BUMP_WORKFLOW} succeeded but no bump/X.Y.Z PR of this repository is open")
 
 
+def _runner_only(api: Callable[..., Any], repo: str, run_id: int) -> bool:
+    """Whether the CI run failed only on the runner side: no job failed (or timed out) after its runner ran its
+    steps. A job "not acquired by Runner" fails with no steps and no runner name. When the jobs cannot be read, or
+    do not fit one page, the failure is posted: a missed post costs more than a spurious one."""
+    try:
+        answer: Any = api("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")
+    except rt.ApiError:
+        return False
+    found: Any = answer.get("jobs") if isinstance(answer, dict) else None
+    if not isinstance(found, list) or answer.get("total_count") != len(found):
+        return False
+    runner_failed: bool = False
+    for job in found:
+        if not isinstance(job, dict):
+            return False
+        conclusion: Any = job.get("conclusion")
+        if conclusion in PASSED_CONCLUSIONS:
+            continue
+        if conclusion in FAILED_CONCLUSIONS and job.get("steps") and job.get("runner_name"):
+            return False
+        if conclusion not in FAILED_CONCLUSIONS | RUNNER_CONCLUSIONS:
+            return False
+        runner_failed = True
+    # A failed run without one failed job (a workflow file problem, say) is posted.
+    return runner_failed
+
+
 def _ci_failed(run: dict[str, Any], repo: str, ci_workflow: str, api: Callable[..., Any]) -> Route:
     """A ci-failed route for the first failed CI run of the bump PR at its head, or none with the reason."""
     if run.get("conclusion") != "failure":
@@ -173,6 +208,9 @@ def _ci_failed(run: dict[str, Any], repo: str, ci_workflow: str, api: Callable[.
         return _none(f"PR #{number} is not this repository's open {rt.BUMP_BRANCH} PR")
     if pr_head.get("sha") != head:
         return _none(f"PR #{number} moved on since the CI run; its next run decides")
+    if _runner_only(api, repo, run_id):
+        return _none(f"every failed job of CI run {run_id} on PR #{number} failed before running a step (cancelled, "
+                     "a startup failure, or no runner picked it up); a runner problem, not the bump: re-run it")
     return Route("ci-failed", pr=number, head_sha=head, run_id=run_id, workflow=ci_workflow)
 
 

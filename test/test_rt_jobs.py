@@ -195,6 +195,38 @@ class TestWrite(Origin):
         self.assertEqual(rt.write(self.plan(tip, data), data, self.ctx(api), has_pr_token=True)["head_sha"], tip)
         self.assertEqual((self.remote(), api.writes()), (tip, []))
 
+    def test_without_a_pr_token_the_write_job_opens_the_pr_and_reports_it(self) -> None:
+        commit(self.work, {"pyproject.toml": "y\n"}, "feat!: Require openjd-model 0.19", bot=True)
+        tip, data = self.bundle()
+        api = Api({12: open_pr_state()})
+        made = {"number": 40, "html_url": f"https://github.com/{REPO}/pull/40",
+                "head": {"ref": "bot/rt-bump", "sha": tip, "repo": {"full_name": REPO}}}
+
+
+        def answer(method: str, path: str, body: Any = None) -> Any:
+            return made if (method, path) == ("POST", f"/repos/{REPO}/pulls") else api(method, path, body)
+
+        ctx = self.ctx(answer)
+        with mock.patch("builtins.print"):
+            self.assertIsNone(rt.write(self.plan(tip, data), data, ctx, has_pr_token=False))
+        self.assertEqual(ctx.opened, {"number": 40, "action": "create"})
+
+    def test_without_a_pr_token_an_updated_pr_is_reported(self) -> None:
+        commit(self.work, {"pyproject.toml": "y\n"}, "feat!: Require openjd-model 0.19", bot=True)
+        tip, data = self.bundle()
+        ctx = self.ctx(Api())
+        with mock.patch("builtins.print"):
+            self.assertIsNone(rt.write(self.plan(tip, data, action="update", number=12), data, ctx,
+                                       has_pr_token=False))
+        self.assertEqual(ctx.opened, {"number": 12, "action": "update"})
+
+    def test_with_a_pr_token_the_write_job_reports_no_pr(self) -> None:
+        commit(self.work, {"pyproject.toml": "y\n"}, "feat!: Require openjd-model 0.19", bot=True)
+        tip, data = self.bundle()
+        ctx = self.ctx(Api())
+        rt.write(self.plan(tip, data), data, ctx, has_pr_token=True)
+        self.assertEqual(ctx.opened, {})
+
     def test_a_bump_may_change_only_the_pin_files(self) -> None:
         commit(self.work, {"src.py": "evil\n"}, "feat!: Require openjd-model 0.19", bot=True)
         tip, data = self.bundle()
