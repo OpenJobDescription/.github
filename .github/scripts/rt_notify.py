@@ -157,6 +157,8 @@ def send(url: str, body: dict[str, str], opener: Opener = urllib.request.urlopen
     return f"sent (HTTP {status})" if 200 <= status < 300 else f"not sent: HTTP {status}"
 
 
+# send()'s outcome for a post Slack definitely refused (HTTP 4xx), raised or answered.
+_REJECTED = re.compile(r"not sent: HTTP 4[0-9][0-9]\b")
 _SLACK_ERROR = re.compile(r'(?:"error"\s*:\s*")?([a-z][a-z0-9_]{1,60})"?')
 
 
@@ -210,9 +212,11 @@ def main(opener: Opener = urllib.request.urlopen, sleep: Callable[[float], None]
         url: str = webhook_for(event, env)
         outcome: str = send(url, body, opener) if url else "not sent: no Slack webhook is configured"
         default: str = env.get("RT_SLACK_WEBHOOK", "").strip()
-        if outcome.startswith("not sent") and url and default and url != default:
+        if _REJECTED.match(outcome) and url and default and url != default:
             # A rejected action post (its Slack workflow unpublished, or its variables not matching these fields)
-            # still reaches a person through the default webhook rather than being lost.
+            # still reaches a person through the default webhook rather than being lost. Only a 4xx answer is a
+            # definite rejection: a timeout, a 5xx or a dropped connection may follow a delivered post, so a second
+            # post could duplicate it.
             outcome = (f"{outcome.replace('not sent', 'not sent to the action webhook', 1)}; "
                        f"{send(default, body, opener).replace('sent', 'sent to the default webhook', 1)}")
     except NotifyInputError as e:

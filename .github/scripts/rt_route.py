@@ -156,9 +156,10 @@ def _release_pr_opened(run: dict[str, Any], repo: str, default_branch: str, api:
 
 
 def _runner_only(api: Callable[..., Any], repo: str, run_id: int) -> bool:
-    """Whether the CI run failed only on the runner side: no job failed (or timed out) after its runner ran its
-    steps. A job "not acquired by Runner" fails with no steps and no runner name. When the jobs cannot be read, or
-    do not fit one page, the failure is posted: a missed post costs more than a spurious one."""
+    """Whether the CI run failed only on the runner side: every job that did not pass was cancelled, failed to
+    start, or failed (or timed out) before running a step. A job "not acquired by Runner" fails with no steps. A job
+    with any other conclusion, or that failed after its steps started, is a real failure. When the jobs cannot be
+    read, or do not fit one page, the failure is posted: a missed post costs more than a spurious one."""
     try:
         answer: Any = api("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")
     except rt.ApiError:
@@ -173,7 +174,7 @@ def _runner_only(api: Callable[..., Any], repo: str, run_id: int) -> bool:
         conclusion: Any = job.get("conclusion")
         if conclusion in PASSED_CONCLUSIONS:
             continue
-        if conclusion in FAILED_CONCLUSIONS and job.get("steps") and job.get("runner_name"):
+        if conclusion in FAILED_CONCLUSIONS and job.get("steps"):
             return False
         if conclusion not in FAILED_CONCLUSIONS | RUNNER_CONCLUSIONS:
             return False

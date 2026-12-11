@@ -202,6 +202,35 @@ class TestNeverFails(TestCase):
                                       "HTTP 400 (invalid_workflow_input); sent to the default webhook (HTTP 200)")
         self.assertNotIn("secret", out)
 
+    def test_an_action_post_answered_4xx_without_raising_goes_to_the_default_webhook(self) -> None:
+        class Answers404(Opener):
+            def __call__(self, req: Any, timeout: float) -> Any:
+                self.status = 404 if req.full_url == ACTION_HOOK else 200
+                return super().__call__(req, timeout)
+
+        opener = Answers404()
+        code, out = notify(env("bump_ci_failed", RT_PR="44", RT_SLACK_WEBHOOK_ACTION=ACTION_HOOK), opener)
+        self.assertEqual(([u for u, _, _ in opener.sent], out.strip()),
+                         ([ACTION_HOOK, HOOK], "Slack notification bump_ci_failed: not sent to the action webhook: "
+                                               "HTTP 404; sent to the default webhook (HTTP 200)"))
+
+    def test_an_action_post_that_may_have_been_delivered_is_not_sent_again(self) -> None:
+        # A timeout, a 5xx or a dropped connection may follow a delivered post: a second post could duplicate it.
+        errors: list[tuple[str, BaseException, str]] = [
+            ("a timeout", socket.timeout("timed out"), "not sent: timeout"),
+            ("HTTP 500", urllib.error.HTTPError(ACTION_HOOK, 500, "boom", {}, None),  # type: ignore[arg-type]
+             "not sent: HTTP 500"),
+            ("HTTP 503 answered", urllib.error.HTTPError(ACTION_HOOK, 503, "busy", {}, None),  # type: ignore[arg-type]
+             "not sent: HTTP 503"),
+            ("no route", urllib.error.URLError("connection reset"), "not sent: URLError"),
+        ]
+        for name, error, outcome in errors:
+            with self.subTest(name):
+                opener = Opener(error=error)
+                code, out = notify(env("bump_ci_failed", RT_PR="44", RT_SLACK_WEBHOOK_ACTION=ACTION_HOOK), opener)
+                self.assertEqual((code, [u for u, _, _ in opener.sent], out.strip()),
+                                 (0, [ACTION_HOOK], f"Slack notification bump_ci_failed: {outcome}"))
+
     def test_an_action_post_the_action_webhook_takes_is_sent_once(self) -> None:
         opener = Opener()
         code, out = notify(env("bump_ci_failed", RT_PR="44", RT_SLACK_WEBHOOK_ACTION=ACTION_HOOK), opener)

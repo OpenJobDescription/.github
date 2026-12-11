@@ -150,7 +150,9 @@ CASES: list[tuple[str, tuple[str, dict[str, Any], dict[str, Any]], dict[str, Any
     ("only a job no runner picked up failed", ci(jobs(job("success"), NOT_ACQUIRED, job("cancelled"))), {}, "none",
      True),
     ("only runner-side conclusions", ci(jobs(job("startup_failure", 0, ""), job("cancelled", 1))), {}, "none", True),
-    ("a failure with no runner name", ci(jobs(job("failure", steps=2, runner=""))), {}, "none", True),
+    # Steps ran, so the job failed after starting: posted even when the runner name is missing.
+    ("a failure with steps and no runner name", ci(jobs(job("failure", steps=2, runner=""))), {}, "ci-failed", True),
+    ("an unknown job conclusion", ci(jobs(job("success"), job("action_required"))), {}, "ci-failed", True),
     ("a real failure beside a runner failure", ci(jobs(NOT_ACQUIRED, job("failure"), job("cancelled"))), {},
      "ci-failed", True),
     ("a timed-out job with steps", ci(jobs(job("timed_out"))), {}, "ci-failed", True),
