@@ -15,7 +15,9 @@
 # A run outside the upstream organizations (a fork) prefixes the title with "[fork test]", before the emoji.
 #
 # A notification never fails the train: every outcome, a failed post or a malformed field included, exits 0 with a
-# one-line note. The webhook URL is never printed, and no exception text that could hold it is printed either.
+# one-line note, with Slack's error code when it rejects a post. An ACTION_EVENTS post the action webhook rejects is
+# sent to the default webhook instead. The webhook URL is never printed, and no exception text or Slack answer
+# that could hold it is printed either.
 from __future__ import annotations
 
 import json
@@ -147,12 +149,30 @@ def send(url: str, body: dict[str, str], opener: Opener = urllib.request.urlopen
         with opener(req, timeout=TIMEOUT_S) as resp:
             status: int = int(getattr(resp, "status", 0) or 0)
     except urllib.error.HTTPError as e:
-        return f"not sent: HTTP {e.code}"
+        return f"not sent: HTTP {e.code}{_slack_error(e)}"
     except (socket.timeout, TimeoutError):
         return "not sent: timeout"
     except Exception as e:  # noqa: BLE001 - a notification must never fail the train
         return f"not sent: {type(e).__name__}"
     return f"sent (HTTP {status})" if 200 <= status < 300 else f"not sent: HTTP {status}"
+
+
+_SLACK_ERROR = re.compile(r'(?:"error"\s*:\s*")?([a-z][a-z0-9_]{1,60})"?')
+
+
+def _slack_error(e: urllib.error.HTTPError) -> str:
+    """Slack's error code from a rejected post, as " (code)", or "" when the answer is not one (it is never echoed)."""
+    try:
+        text: str = (e.read(512) or b"").decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001 - the code is a diagnostic only
+        return ""
+    if text.startswith("{"):
+        try:
+            text = str(json.loads(text).get("error", ""))
+        except (ValueError, AttributeError):
+            return ""
+    match: re.Match[str] | None = _SLACK_ERROR.fullmatch(text)
+    return f" ({match.group(1)})" if match else ""
 
 
 def _pypi_has(url: str) -> bool:
@@ -189,6 +209,12 @@ def main(opener: Opener = urllib.request.urlopen, sleep: Callable[[float], None]
         body: dict[str, str] = payload(env, found)
         url: str = webhook_for(event, env)
         outcome: str = send(url, body, opener) if url else "not sent: no Slack webhook is configured"
+        default: str = env.get("RT_SLACK_WEBHOOK", "").strip()
+        if outcome.startswith("not sent") and url and default and url != default:
+            # A rejected action post (its Slack workflow unpublished, or its variables not matching these fields)
+            # still reaches a person through the default webhook rather than being lost.
+            outcome = (f"{outcome.replace('not sent', 'not sent to the action webhook', 1)}; "
+                       f"{send(default, body, opener).replace('sent', 'sent to the default webhook', 1)}")
     except NotifyInputError as e:
         outcome = f"not sent: {e}"
     except Exception as e:  # noqa: BLE001 - a notification must never fail the train

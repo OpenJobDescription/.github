@@ -171,6 +171,43 @@ class TestNeverFails(TestCase):
                 self.assertNotIn("secret-default", out)
                 self.assertNotIn("hooks.slack", out)
 
+    def test_a_rejected_post_names_slacks_error_but_nothing_else(self) -> None:
+        for body, shown in ((b'{"ok":false,"error":"invalid_workflow_input"}', "HTTP 400 (invalid_workflow_input)"),
+                            (b"no_text", "HTTP 400 (no_text)"),
+                            (b"<html>secret-default hooks.slack</html>", "HTTP 400\n")):
+            with self.subTest(body=body):
+                opener = Opener(error=urllib.error.HTTPError(HOOK, 400, "Bad Request", {},  # type: ignore[arg-type]
+                                                             io.BytesIO(body)))
+                code, out = notify(env("released", RT_VERSION="0.19.0"), opener)
+                self.assertEqual(code, 0)
+                self.assertIn(shown, out)
+                self.assertNotIn("secret-default", out)
+                self.assertNotIn("hooks.slack", out)
+
+    def test_an_action_post_the_action_webhook_rejects_goes_to_the_default_webhook(self) -> None:
+        class Rejects(Opener):
+            def __call__(self, req: Any, timeout: float) -> Any:
+                if req.full_url == ACTION_HOOK:
+                    self.sent.append((req.full_url, json.loads(req.data), timeout))
+                    raise urllib.error.HTTPError(ACTION_HOOK, 400, "Bad Request", {},  # type: ignore[arg-type]
+                                                 io.BytesIO(b"invalid_workflow_input"))
+                return super().__call__(req, timeout)
+
+        opener = Rejects()
+        code, out = notify(env("bump_ci_failed", RT_PR="44", RT_SLACK_WEBHOOK_ACTION=ACTION_HOOK), opener)
+        self.assertEqual(code, 0)
+        self.assertEqual([u for u, _, _ in opener.sent], [ACTION_HOOK, HOOK])
+        self.assertEqual(opener.sent[0][1], opener.sent[1][1])
+        self.assertEqual(out.strip(), "Slack notification bump_ci_failed: not sent to the action webhook: "
+                                      "HTTP 400 (invalid_workflow_input); sent to the default webhook (HTTP 200)")
+        self.assertNotIn("secret", out)
+
+    def test_an_action_post_the_action_webhook_takes_is_sent_once(self) -> None:
+        opener = Opener()
+        code, out = notify(env("bump_ci_failed", RT_PR="44", RT_SLACK_WEBHOOK_ACTION=ACTION_HOOK), opener)
+        self.assertEqual(([u for u, _, _ in opener.sent], out.strip()),
+                         ([ACTION_HOOK], "Slack notification bump_ci_failed: sent (HTTP 200)"))
+
     def test_no_webhook_sends_nothing(self) -> None:
         values = env("released", RT_VERSION="0.19.0")
         del values["RT_SLACK_WEBHOOK"]
