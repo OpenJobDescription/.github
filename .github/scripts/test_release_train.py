@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -116,6 +117,8 @@ class Hub:
                 "refs": {"mainline": "base1", "main": "base1"},
             }
         self.data[SESSIONS]["files"][("0.15.0", "pyproject.toml")] = SESSIONS_PY
+        # this workflow's runs, newest first: the current run, then the previous one
+        self.own_runs: list[dict[str, Any]] = [run(100, T, ""), run(99, T - timedelta(minutes=10))]
         self.writes: list[tuple[str, str, Any]] = []
 
     def repo(self, full: str) -> dict[str, Any]:
@@ -132,6 +135,8 @@ class Hub:
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)", path)
         assert m, path
         full, rest = m.group(1), m.group(2)
+        if full == OWN:
+            return self.own(rest)
         d: dict[str, Any] = self.data[full]
         if rest.startswith("/releases"):
             return d["releases"]
@@ -146,7 +151,13 @@ class Hub:
             ]
         if w := re.fullmatch(r"/actions/workflows/([^/]+)/runs.*", rest):
             runs: list[dict[str, Any]] = d["runs"].setdefault(w.group(1), [])
+            if "per_page=10" in rest and not any(r["id"] == 5000 for r in runs):
+                runs.append(run(5000, T))  # the run a dispatch started, already done
             return {"workflow_runs": runs}
+        if c := re.fullmatch(r"/actions/runs/(\d+)/jobs.*", rest):
+            return {"jobs": d["jobs"][int(c.group(1))]}
+        if c := re.fullmatch(r"/actions/jobs/(\d+)/logs", rest):
+            return d["logs"][int(c.group(1))]
         if c := re.fullmatch(r"/contents/(.+)\?ref=(.+)", rest):
             text: str = d["files"][c.group(2), c.group(1)]
             return {"content": base64.b64encode(text.encode()).decode()}
@@ -170,6 +181,9 @@ class Hub:
                     p.update(body)
         return None
 
+    def own(self, rest: str) -> Any:
+        return {"workflow_runs": self.own_runs}
+
     def wrote(self, method: str, suffix: str) -> list[Any]:
         return [b for m, p, b in self.writes if m == method and p.endswith(suffix)]
 
@@ -190,6 +204,8 @@ def make(
     reg: Reg | None = None,
     *,
     dry: bool = False,
+    kickoff: bool = False,
+    check: Callable[[rt.Repo], bool] = lambda r: False,
 ) -> rt.Train:
     def rust(r: rt.Repo, c: dict[str, str]) -> dict[str, str]:
         return {f: f"{f} {c}" for f in rt.RUST_FILES}
@@ -200,6 +216,12 @@ def make(
         reg or Reg(),
         dry=dry,
         bump_rust=rust,
+        own_repo=OWN,
+        run_id=int(hub.own_runs[0]["id"]),
+        kickoff_now=kickoff,
+        now=lambda: T,
+        sleep=lambda s: None,
+        check=check,
     )
 
 
@@ -308,3 +330,61 @@ def test_a_superseded_untouched_pr_is_closed_and_a_rerun_opens_no_duplicate() ->
 def test_a_malformed_config_is_refused(text: str, message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         rt.config(text)
+
+
+# -- releases ---------------------------------------------------------------------------------------------------
+
+
+def test_kickoff_is_held_while_a_parent_settles_or_the_repos_own_bump_is_pending() -> None:
+    reg = Reg()
+    reg.crates["openjd-model"] = "0.18.1"
+    train = make(Hub(), reg, kickoff=True, check=lambda r: True, dry=True)
+    train.run()
+    assert "model: dry run, would open" in "\n".join(train.log)
+    assert any(
+        x.startswith("model:") and x.endswith("kickoff held (own bump pending)") for x in train.log
+    )
+    assert any(x.startswith("sessions:") and x.endswith("kickoff held (model)") for x in train.log)
+    assert not any("would dispatch" in x for x in train.log)
+
+
+def _merged_pr(hub: Hub, full: str) -> None:
+    merged: datetime = T - timedelta(hours=2)
+    hub.repo(full)["pulls"].append(
+        pr(9, "release-train/bump-1111bbbb", full, merged, merged=merged)
+    )
+
+
+def test_a_merged_bump_pr_dispatches_release_bump_once() -> None:
+    hub = Hub()
+    _merged_pr(hub, MODEL)
+    make(hub).run()
+    assert hub.wrote("POST", f"{MODEL}/actions/workflows/release_bump.yml/dispatches") == [
+        {"ref": "mainline"}
+    ]
+    hub.writes.clear()
+    make(hub).run()
+    assert hub.wrote("POST", "/dispatches") == []
+
+
+@pytest.mark.parametrize(
+    ("log", "noop"),
+    [
+        pytest.param(
+            "No release will be made, 0.15.0 has already been released!\n", True, id="noop"
+        ),
+        pytest.param("error: push rejected\n", False, id="other-error"),
+    ],
+)
+def test_a_bump_that_released_nothing_settles_the_parent_and_another_failure_does_not(
+    log: str, noop: bool
+) -> None:
+    hub = Hub()
+    _merged_pr(hub, MODEL)
+    hub.repo(MODEL)["releases"].append(release("0.16.0", T - timedelta(days=2)))
+    hub.repo(MODEL)["runs"][rt.BUMP_WORKFLOW] = [run(5100, T - timedelta(minutes=6), "failure")]
+    steps = [{"name": "NextSemver", "conclusion": "failure"}]
+    hub.repo(MODEL)["jobs"] = {5100: [{"id": 510, "conclusion": "failure", "steps": steps}]}
+    hub.repo(MODEL)["logs"] = {510: log}
+    make(hub).run()
+    assert len(hub.wrote("POST", f"{SESSIONS}/pulls")) == (1 if noop else 0)
