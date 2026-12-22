@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import re
 import shutil
 import subprocess
 import sys
+import urllib.error
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -119,6 +121,8 @@ class Hub:
         self.data[SESSIONS]["files"][("0.15.0", "pyproject.toml")] = SESSIONS_PY
         # this workflow's runs, newest first: the current run, then the previous one
         self.own_runs: list[dict[str, Any]] = [run(100, T, ""), run(99, T - timedelta(minutes=10))]
+        self.annotations: dict[int, list[dict[str, str]]] = {}  # by run id
+        self.bump_opens: dict[str, dict[str, Any]] = {}  # the release PR a dispatched Bump opens
         self.writes: list[tuple[str, str, Any]] = []
 
     def repo(self, full: str) -> dict[str, Any]:
@@ -153,11 +157,15 @@ class Hub:
             runs: list[dict[str, Any]] = d["runs"].setdefault(w.group(1), [])
             if "per_page=10" in rest and not any(r["id"] == 5000 for r in runs):
                 runs.append(run(5000, T))  # the run a dispatch started, already done
+                if full in self.bump_opens:
+                    d["pulls"].append(self.bump_opens.pop(full))
             return {"workflow_runs": runs}
         if c := re.fullmatch(r"/actions/runs/(\d+)/jobs.*", rest):
             return {"jobs": d["jobs"][int(c.group(1))]}
         if c := re.fullmatch(r"/actions/jobs/(\d+)/logs", rest):
             return d["logs"][int(c.group(1))]
+        if c := re.fullmatch(r"/actions/runs\?head_sha=(\w+).*", rest):
+            return {"workflow_runs": [r for r in d.get("ci", []) if r["head_sha"] == c.group(1)]}
         if c := re.fullmatch(r"/contents/(.+)\?ref=(.+)", rest):
             text: str = d["files"][c.group(2), c.group(1)]
             return {"content": base64.b64encode(text.encode()).decode()}
@@ -182,6 +190,10 @@ class Hub:
         return None
 
     def own(self, rest: str) -> Any:
+        if c := re.fullmatch(r"/actions/runs/(\d+)/jobs.*", rest):
+            return {"jobs": [{"id": int(c.group(1))}]}
+        if c := re.fullmatch(r"/check-runs/(\d+)/annotations.*", rest):
+            return self.annotations.get(int(c.group(1)), [])
         return {"workflow_runs": self.own_runs}
 
     def wrote(self, method: str, suffix: str) -> list[Any]:
@@ -199,6 +211,29 @@ class Reg(rt.Registry):
         return OLD
 
 
+class Resp(io.BytesIO):
+    status: int = 200
+
+
+class SlackServer:
+    """Webhooks by URL: each answers a status, records the URLs it was posted to."""
+
+    def __init__(self, answers: dict[str, int] | None = None) -> None:
+        self.answers: dict[str, int] = answers or {}
+        self.urls: list[str] = []
+
+    def __call__(self, req: Any, timeout: float) -> Any:
+        self.urls.append(req.full_url)
+        status: int = self.answers.get(req.full_url, 200)
+        if status >= 400:
+            raise urllib.error.HTTPError(req.full_url, status, "no", {}, io.BytesIO(b"bad"))  # type: ignore[arg-type]
+        return Resp()
+
+
+DEFAULT_HOOK: str = "https://hooks.example/default-secret"
+ACTION_HOOK: str = "https://hooks.example/action-secret"
+
+
 def make(
     hub: Hub,
     reg: Reg | None = None,
@@ -206,6 +241,7 @@ def make(
     dry: bool = False,
     kickoff: bool = False,
     check: Callable[[rt.Repo], bool] = lambda r: False,
+    server: SlackServer | None = None,
 ) -> rt.Train:
     def rust(r: rt.Repo, c: dict[str, str]) -> dict[str, str]:
         return {f: f"{f} {c}" for f in rt.RUST_FILES}
@@ -222,7 +258,20 @@ def make(
         now=lambda: T,
         sleep=lambda s: None,
         check=check,
+        hooks=rt.Webhooks(DEFAULT_HOOK, ACTION_HOOK, opener=server or SlackServer()),
     )
+
+
+def events(train: rt.Train) -> list[tuple[str, str]]:
+    return [(b["event"], b["repo"]) for b in train.sent]
+
+
+def next_run(hub: Hub, out: str, minutes: int) -> None:
+    """The current run succeeded with the annotations it printed in `out`; the next starts `minutes` after T."""
+    done: dict[str, Any] = {**hub.own_runs[0], "status": "completed", "conclusion": "success"}
+    notes = re.findall(r"^::\w+ title=([\w-]+)::(.*)$", out, re.M)
+    hub.annotations[done["id"]] = [{"title": t, "message": m} for t, m in notes]
+    hub.own_runs = [run(done["id"] + 1, T + timedelta(minutes=minutes), ""), done]
 
 
 # -- pins -------------------------------------------------------------------------------------------------------
@@ -388,3 +437,62 @@ def test_a_bump_that_released_nothing_settles_the_parent_and_another_failure_doe
     hub.repo(MODEL)["logs"] = {510: log}
     make(hub).run()
     assert len(hub.wrote("POST", f"{SESSIONS}/pulls")) == (1 if noop else 0)
+
+
+# -- Slack ------------------------------------------------------------------------------------------------------
+
+
+def test_an_event_is_posted_exactly_once_across_two_runs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub = Hub()
+    hub.repo(CLI)["releases"].append(release("0.14.1", T - timedelta(minutes=5)))
+    _merged_pr(hub, SESSIONS)
+    hub.bump_opens[SESSIONS] = pr(
+        12, "bump/0.16.0", SESSIONS, T + timedelta(minutes=3), "chore(release): 0.16.0"
+    )
+    first = make(hub)
+    first.run()
+    assert events(first) == [("released", CLI), ("release_pr_opened", SESSIONS)]
+    next_run(hub, capsys.readouterr().out, 10)
+    second = make(hub)
+    second.run()
+    assert events(second) == []
+
+
+@pytest.mark.parametrize(
+    ("attempt", "steps", "posted"),
+    [
+        pytest.param(1, [{"name": "Run Linting"}], True, id="first-attempt"),
+        pytest.param(2, [{"name": "Run Linting"}], False, id="rerun"),
+        pytest.param(1, [], False, id="runner-only"),
+    ],
+)
+def test_bump_ci_failed_is_posted_for_a_first_attempt_failure_with_steps_only(
+    attempt: int, steps: list[dict[str, str]], posted: bool
+) -> None:
+    hub = Hub()
+    hub.repo(SESSIONS)["pulls"].append(pr(7, "release-train/bump-0000aaaa", SESSIONS, OLD))
+    ci = run(31, T - timedelta(minutes=6), "failure", name="Code Quality", head_sha="head1")
+    hub.repo(SESSIONS)["ci"] = [{**ci, "run_attempt": attempt}]
+    hub.repo(SESSIONS)["jobs"] = {31: [{"conclusion": "failure", "steps": steps}]}
+    train = make(hub)
+    train.run()
+    assert events(train) == ([("bump_ci_failed", SESSIONS)] if posted else [])
+
+
+@pytest.mark.parametrize(
+    ("status", "urls"),
+    [
+        pytest.param(400, [ACTION_HOOK, DEFAULT_HOOK], id="4xx-falls-back"),
+        pytest.param(503, [ACTION_HOOK], id="5xx-not-repeated"),
+    ],
+)
+def test_an_action_post_falls_back_to_the_default_webhook_only_on_a_4xx_and_never_prints_a_url(
+    status: int, urls: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = SlackServer({ACTION_HOOK: status})
+    make(Hub(), server=server).post("bump_ci_failed", SESSIONS, "x", "", "", "", "", "fix x 7")
+    assert server.urls == urls
+    out: str = capsys.readouterr().out
+    assert f"not sent: HTTP {status}" in out and "hooks.example" not in out
