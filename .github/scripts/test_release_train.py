@@ -123,6 +123,7 @@ class Hub:
         self.own_runs: list[dict[str, Any]] = [run(100, T, ""), run(99, T - timedelta(minutes=10))]
         self.annotations: dict[int, list[dict[str, str]]] = {}  # by run id
         self.bump_opens: dict[str, dict[str, Any]] = {}  # the release PR a dispatched Bump opens
+        self.fail: dict[str, int] = {}  # path regex -> HTTP status raised for a GET
         self.writes: list[tuple[str, str, Any]] = []
 
     def repo(self, full: str) -> dict[str, Any]:
@@ -132,6 +133,9 @@ class Hub:
         return lambda method, path, body=None: self.request(method, path, body)
 
     def request(self, method: str, path: str, body: Any = None) -> Any:
+        for pattern, status in self.fail.items():
+            if method == "GET" and re.search(pattern, path):
+                raise rt.ApiError(status, f"{method} {path}: HTTP {status}")
         if method != "GET":
             self.writes.append((method, path, body))
         if path == "/user":
@@ -496,3 +500,36 @@ def test_an_action_post_falls_back_to_the_default_webhook_only_on_a_4xx_and_neve
     assert server.urls == urls
     out: str = capsys.readouterr().out
     assert f"not sent: HTTP {status}" in out and "hooks.example" not in out
+
+
+# -- errors, schedule -------------------------------------------------------------------------------------------
+
+
+def test_a_failing_repo_does_not_stop_the_others_alerts_once_and_posts_what_it_owes_on_recovery(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub, reg = Hub(), Reg()
+    reg.crates["openjd-expr"] = "0.18.2"
+    hub.fail[rf"^/repos/{WA}/"] = 401
+    first = make(hub, reg)
+    assert first.run() == 0
+    assert len(hub.wrote("POST", f"{MODEL}/pulls")) == 1
+    assert events(first) == [("workflow_error", WA)]
+    next_run(hub, capsys.readouterr().out, 10)
+    second = make(hub, reg)
+    second.run()
+    assert ("workflow_error", WA) not in events(second)
+    next_run(hub, capsys.readouterr().out, 20)
+    hub.fail.clear()
+    hub.repo(WA)["releases"].append(release("0.33.1", T - timedelta(minutes=5)))
+    third = make(hub, reg)
+    third.run()
+    assert events(third) == [("released", WA)]
+
+
+def test_a_disabled_run_is_skipped_so_it_never_starts_the_next_window() -> None:
+    workflow: str = (Path(__file__).parents[1] / "workflows" / "release_train.yml").read_text()
+    job: str = workflow.split("\n  train:\n", 1)[1].split("\n    steps:", 1)[0]
+    assert "    if: vars.RELEASE_TRAIN_ENABLED == 'true' || inputs.dry_run\n" in job + "\n"
+    runs = [run(1, T - timedelta(minutes=30)), run(2, T - timedelta(minutes=10), "skipped")]
+    assert rt.window(runs, 9, T) == (T - timedelta(minutes=30), 1)
