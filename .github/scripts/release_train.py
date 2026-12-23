@@ -59,8 +59,7 @@ ERROR_TITLE = "release-train-error"
 OWED = re.compile(r"events owed since (\S+Z); ")
 ANNOUNCED_TITLE = "release-train-announced"  # message: "<key> #<number> <created_at>"
 ANNOUNCED = re.compile(r"(\w+) #(\d+) (\S+Z)")
-TOKEN = "CI_TOKEN"
-TOKEN_AWS_DEADLINE = "CI_TOKEN_AWS_DEADLINE"
+TOKEN = "CI_TOKEN"  # one token for every repository, in both organizations
 CRATES = ("openjd-expr", "openjd-model", "openjd-sessions")
 CARGO_TOML = "rust-bindings/Cargo.toml"
 PYPROJECT = "pyproject.toml"
@@ -94,7 +93,6 @@ class Repo:
     branch: str
     package: str
     parents: tuple[str, ...]
-    token_env: str
     ci: tuple[str, ...] = ()  # PR CI workflows whose failure on a bump PR is posted
 
     @property
@@ -143,11 +141,10 @@ def config(text: str = "") -> Config:
     )
     repos: dict[str, Repo] = {}
     for key, (owner, name, branch, package, parents) in UPSTREAM.items():
-        token: str = TOKEN_AWS_DEADLINE if owner == AWSD else TOKEN
         up: tuple[str, ...] = tuple(filter(None, parents.split(",")))
         ci: tuple[str, ...] = tuple(filter(None, CI.get(key, "").split(",")))
         branch = branches.get(name, branch)
-        repos[key] = Repo(key, owners.get(owner, owner), name, branch, package, up, token, ci)
+        repos[key] = Repo(key, owners.get(owner, owner), name, branch, package, up, ci)
     flags: tuple[bool, bool] = (_flag(doc, "prereleases", False), _flag(doc, "pypi", True))
     if not isinstance(prefix := doc.get("title_prefix", ""), str):
         raise ValueError("RELEASE_TRAIN_CONFIG title_prefix must be a string")
@@ -670,7 +667,7 @@ class Train:
     held: set[str] = field(default_factory=set)
     _st: dict[str, State] = field(default_factory=dict)
     _targets: dict[str, dict[str, str] | None] = field(default_factory=dict)
-    _user: dict[str, Json] = field(default_factory=dict)
+    _user: Json = field(default_factory=dict)
     _noop: dict[tuple[str, int], bool] = field(default_factory=dict)
     # release PRs posted when their Release: Bump ran, by (key, number): created_at
     announced: dict[tuple[str, int], datetime] = field(default_factory=dict)
@@ -682,7 +679,7 @@ class Train:
         return self.cfg.repos[key]
 
     def get(self, key: str, path: str) -> Any:
-        return self.api(self.repo(key).token_env)("GET", f"/repos/{self.repo(key).full}{path}")
+        return self.api(TOKEN)("GET", f"/repos/{self.repo(key).full}{path}")
 
     def in_w(self, t: datetime) -> bool:
         return self.S < t <= self.T
@@ -898,11 +895,10 @@ class Train:
         return {a for p in self.repo(key).parents for a in {p} | self.ancestors(p)}
 
     def user(self, key: str) -> Json:
-        """The token's user (read once per token)."""
-        token: str = self.repo(key).token_env
-        if token not in self._user:
-            self._user[token] = dict(self.api(token)("GET", "/user"))
-        return self._user[token]
+        """The token's user (read once)."""
+        if not self._user:
+            self._user = dict(self.api(TOKEN)("GET", "/user"))
+        return self._user
 
     def human_touched(self, key: str, pr: Json) -> bool:
         login: str = self.user(key)["login"]
@@ -916,7 +912,7 @@ class Train:
             return self.say(f"{key}: dry run, would {what}")
         self.say(f"{key}: {what}")
         r: Repo = self.repo(key)
-        return self.api(r.token_env)(method, f"/repos/{r.full}{path}", body)
+        return self.api(TOKEN)(method, f"/repos/{r.full}{path}", body)
 
     def close(self, key: str, pr: Json, why: str) -> None:
         n: int = int(pr["number"])
@@ -980,7 +976,7 @@ class Train:
             paths: str = ", ".join(sorted(files))
             self.say(f"{key}: dry run, would open {branch} from {r.branch}: {title} ({paths})")
             return {"number": 0, "head": {"ref": branch}}
-        call, base = self.api(r.token_env), f"/repos/{r.full}"
+        call, base = self.api(TOKEN), f"/repos/{r.full}"
         login: str = str(self.user(key)["login"])
         email: str = f"{self.user(key)['id']}+{login}@users.noreply.github.com"
         head: str = str(self.get(key, f"/git/ref/heads/{r.branch}")["object"]["sha"])
@@ -1424,7 +1420,8 @@ def main(argv: list[str]) -> int:
 
     def api(token_env: str) -> Api:
         if not (token := env.get(token_env, "").strip()):
-            raise RuntimeError(f"the {token_env} secret is not set")
+            where: str = " (a secret of the release environment)" if token_env == TOKEN else ""
+            raise RuntimeError(f"the {token_env} secret is not set{where}")
         return github(token)
 
     dry: bool = env.get("RT_DRY_RUN") == "true"

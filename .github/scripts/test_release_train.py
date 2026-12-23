@@ -310,6 +310,30 @@ def test_wa_pins_sessions_exactly_and_copies_the_model_range_from_the_sessions_t
     assert '"openjd-sessions == 0.16.1"' in tree and '"openjd-model >= 0.16,< 0.17"' in tree
 
 
+def test_every_repository_in_both_organizations_is_called_with_ci_token() -> None:
+    hub = Hub()
+    hub.repo(SESSIONS)["releases"].append(release("0.16.1", T - timedelta(days=2)))
+    hub.repo(SESSIONS)["files"][("0.16.1", "pyproject.toml")] = SESSIONS_016
+    calls: list[tuple[str, str]] = []
+    api: Callable[[str], rt.Api] = hub.api
+
+    def recording(token: str) -> rt.Api:
+        call: rt.Api = api(token)
+
+        def wrapped(method: str, path: str, body: Any = None) -> Any:
+            calls.append((token, path))
+            return call(method, path, body)
+
+        return wrapped
+
+    hub.api = recording  # type: ignore[method-assign]
+    make(hub).run()
+    others: set[str] = {t for t, p in calls if not p.startswith(f"/repos/{OWN}/")}
+    assert others == {"CI_TOKEN"}
+    assert ("CI_TOKEN", "/user") in calls
+    assert hub.wrote("POST", f"{WA}/pulls") and WA.startswith("aws-deadline/")
+
+
 def test_model_bump_pr_opens_with_cargo_files_when_the_licenses_cannot_be_regenerated(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -9,13 +9,14 @@
 # Inert until the variable RELEASE_TRAIN_ENABLED is true: the job is skipped, so the run concludes skipped and the
 # next enabled run posts what happened meanwhile, within the last 24 hours. A dry run works without it and writes
 # and posts nothing.
-# Secrets:
-#   CI_TOKEN                the machine user's token. It needs push, pull requests and workflow dispatch on
-#                           openjd-model-for-python, openjd-sessions-for-python, openjd-cli and
-#                           deadline-cloud-worker-agent, read on openjd-rs, and workflow enable on this repository:
-#                           a fine-grained token with Contents, Pull requests and Actions read/write on those
-#                           repositories and this one, or a classic token with the repo and workflow scopes.
-#   CI_TOKEN_AWS_DEADLINE   optional: a token for aws-deadline when CI_TOKEN does not cover that organization.
+# Setup: create an environment named release in this repository with no required reviewers and no branch policy
+# that excludes the default branch, holding these environment secrets (the job reads them through
+# `environment: release`, with deployment: false so the poll records no deployments):
+#   CI_TOKEN                the client-software-ci machine user's classic token with the repo scope, one token for
+#                           both organizations: push, pull requests and workflow dispatch on openjd-model-for-python,
+#                           openjd-sessions-for-python, openjd-cli and deadline-cloud-worker-agent, read on
+#                           openjd-rs, and workflow enable on this repository (its keepalive), so the user needs
+#                           write access here and the token rotation must include this repository.
 #   SLACK_WEBHOOK_URL, SLACK_WEBHOOK_URL_ACTION   Slack Workflow webhooks (the second for posts someone must act on).
 # Variables: RELEASE_TRAIN_ENABLED; RELEASE_TRAIN_CONFIG (optional JSON, see config() in the script) points the
 # train at other owners and branches, for example a set of forks.
@@ -56,6 +57,10 @@ jobs:
     # happens while the train is disabled is posted once it is enabled again.
     if: vars.RELEASE_TRAIN_ENABLED == 'true' || inputs.dry_run
     runs-on: ubuntu-latest
+    # The secrets are the release environment's; both steps (the run and the crash report) read them.
+    environment:
+      name: release
+      deployment: false
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -71,7 +76,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CI_TOKEN: ${{ secrets.CI_TOKEN }}
-          CI_TOKEN_AWS_DEADLINE: ${{ secrets.CI_TOKEN_AWS_DEADLINE || secrets.CI_TOKEN }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           SLACK_WEBHOOK_URL_ACTION: ${{ secrets.SLACK_WEBHOOK_URL_ACTION }}
           RELEASE_TRAIN_CONFIG: ${{ vars.RELEASE_TRAIN_CONFIG }}
