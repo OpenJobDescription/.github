@@ -9,30 +9,31 @@ on:
         default: ""
         type: string        
 
+# The bump runs in two jobs so that no third-party code runs next to CI_TOKEN:
+#
+# - build: no secrets and no environment. Installs requirements-release.txt, runs semantic-release
+#   and the repository's changelog script, and uploads the staged change as artifact bump-result.
+# - push: environment release, holds CI_TOKEN. Installs and runs nothing from the repository or
+#   from PyPI (only git and gh). Treats bump-result as untrusted, validates it, then commits,
+#   pushes bump/<version> and opens the release PR.
 jobs:
-  Bump:
+  build:
+    name: Build
     runs-on: ubuntu-latest
-    environment: release
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: mainline
           fetch-depth: 0
-          token: ${{ secrets.CI_TOKEN }}
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
-
-      - name: ConfigureGit
-        run: |
-          git config --local user.email ${{secrets.EMAIL}}
-          git config --local user.name ${{secrets.USER}}
 
       - name: NextSemver
         env:
@@ -51,10 +52,10 @@ jobs:
           pip install -r requirements-release.txt
           
           # Run semantic-release to generate new changelog
+          # shellcheck disable=SC2086 # BUMP_ARGS is empty or one flag
           NEXT_SEMVER=$(semantic-release -v --strict version --no-commit --no-push --no-tag $BUMP_ARGS)
 
-          echo "NEXT_SEMVER=$NEXT_SEMVER" >> $GITHUB_ENV
-          git checkout -b bump/$NEXT_SEMVER
+          echo "NEXT_SEMVER=$NEXT_SEMVER" >> "$GITHUB_ENV"
 
 
       - name: GenerateChangeLog
@@ -66,20 +67,119 @@ jobs:
 
           git add CHANGELOG.md
 
-          git commit -sm "chore(release): $NEXT_SEMVER"
+          # Save the release notes for the PR body. They go to a file, not $GITHUB_ENV, so no
+          # line in them can set environment variables.
+          mkdir -p "$RUNNER_TEMP/bump-result"
+          python .github/scripts/get_latest_changelog.py > "$RUNNER_TEMP/bump-result/notes.md"
 
-          echo "NEXT_SEMVER=$NEXT_SEMVER" >> $GITHUB_ENV
-          {
-            echo 'RELEASE_NOTES<<EOF'
-            python .github/scripts/get_latest_changelog.py
-            echo EOF
-          } >> $GITHUB_ENV
+      - name: SaveResult
+        run: |
+          # Everything staged above is what the push job commits.
+          out="$RUNNER_TEMP/bump-result"
+          printf '%s\n' "$NEXT_SEMVER" > "$out/version"
+          git rev-parse HEAD > "$out/base"
+          git diff --cached --binary --no-color --no-ext-diff HEAD > "$out/change.patch"
+          git diff --cached --stat HEAD
+
+      - name: Upload result
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bump-result
+          path: ${{ runner.temp }}/bump-result
+          if-no-files-found: error
+          retention-days: 1
+
+  push:
+    name: Push
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: mainline
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download result
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bump-result
+          path: ${{ runner.temp }}/bump-result
+
+      - name: ValidateResult
+        run: |
+          # The build job ran third-party code, so its result is untrusted. Refuse it unless it
+          # holds exactly the expected files, the version is X.Y.Z, it was built from the commit
+          # checked out here, and the change applies cleanly and touches nothing under .github/.
+          set -euo pipefail
+          fail() { echo "::error::Refusing the build job's result: $*"; exit 1; }
+          dir="$RUNNER_TEMP/bump-result"
+          for f in version base change.patch notes.md; do
+            [[ -f "$dir/$f" && ! -L "$dir/$f" ]] || fail "$f is missing or not a regular file"
+          done
+          extra=$(find "$dir" -mindepth 1 ! -name version ! -name base ! -name change.patch ! -name notes.md -print -quit)
+          [[ -z "$extra" ]] || fail "unexpected file ${extra#"$dir"/}"
+          (( $(stat -c %s "$dir/version") <= 64 )) || fail "version is too large"
+          (( $(stat -c %s "$dir/base") <= 64 )) || fail "base is too large"
+          (( $(stat -c %s "$dir/change.patch") <= 10485760 )) || fail "change.patch is over 10 MiB"
+          (( $(stat -c %s "$dir/notes.md") <= 1048576 )) || fail "notes.md is over 1 MiB"
+
+          version=$(<"$dir/version")
+          base=$(<"$dir/base")
+          [[ "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || fail "version is not X.Y.Z"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail "base is not a commit SHA"
+          head=$(git rev-parse HEAD)
+          [[ "$base" == "$head" ]] || fail "it was built from $base, but mainline is now $head; run Release: Bump again"
+
+          [[ -s "$dir/change.patch" ]] || fail "change.patch is empty"
+          git apply --index "$dir/change.patch" || fail "change.patch does not apply to $head"
+          changed=0
+          while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+            changed=$((changed + 1))
+            mode=$(cut -d ' ' -f 2 <<< "$meta")
+            [[ "$mode" != 120000 && "$mode" != 160000 ]] || fail "$path would be a symlink or submodule"
+            lower=${path,,}
+            [[ "$lower" != .github && "$lower" != .github/* ]] || fail "it changes $path"
+          done < <(git diff --cached --raw -z --no-renames HEAD)
+          (( changed > 0 )) || fail "change.patch changes nothing"
+          git diff --cached --stat HEAD
+
+          echo "NEXT_SEMVER=$version" >> "$GITHUB_ENV"
+
+      - name: ConfigureGit
+        env:
+          GIT_USER_EMAIL: ${{ secrets.EMAIL }}
+          GIT_USER_NAME: ${{ secrets.USER }}
+        run: |
+          git config --local user.email "$GIT_USER_EMAIL"
+          git config --local user.name "$GIT_USER_NAME"
+
+      - name: Commit
+        run: |
+          git checkout -b "bump/$NEXT_SEMVER"
+          git commit -sm "chore(release): $NEXT_SEMVER"
 
       - name: PushPR
         env:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
         run: |
-          git push -u origin bump/$NEXT_SEMVER
+          # Checkout did not keep a credential, so pass CI_TOKEN to this one push only. It goes
+          # through git's environment config, not the command line.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git push -u origin "bump/$NEXT_SEMVER"
+
+          # The notes file keeps its trailing newline; the PR body never had one.
+          RELEASE_NOTES=$(<"$RUNNER_TEMP/bump-result/notes.md")
+          printf '%s' "$RELEASE_NOTES" > "$RUNNER_TEMP/pr-body.md"
 
           # Needs "Allow GitHub Actions to create and approve pull requests" under Settings > Actions
-          gh pr create --base mainline --title "chore(release): $NEXT_SEMVER" --body "$RELEASE_NOTES"
+          gh pr create --base mainline --title "chore(release): $NEXT_SEMVER" --body-file "$RUNNER_TEMP/pr-body.md"
