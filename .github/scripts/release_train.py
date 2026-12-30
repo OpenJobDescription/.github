@@ -5,8 +5,14 @@
 #
 # Every run reads the whole state from GitHub, PyPI and crates.io, so every step is idempotent and nothing is
 # stored between runs. A person merges every PR; Slack says what to merge or fix.
+#
+# This script is the workflow's train job, which holds CI_TOKEN and the webhooks. It runs no repository or registry
+# code and does not import subprocess: the kickoff check (semantic-release) and the openjd-model crate bump (cargo,
+# cargo-about, the license script) run in the plan job (release_train_plan.py), which has no secrets. Its results
+# reach this job as plan.json, which is validated here (read_plan) and used only for the head this job reads itself.
 #   notify   posts what happened in this run's window W = (S, T]: T is this run's start, S the start of the newest
-#            earlier successful run that was not a dry run. Each event has one fixed time, so it is posted once.
+#            earlier run that ran and was not a dry run, whatever its result. Each event has one fixed time, so it
+#            is posted once in normal runs; after a crash or a timeout an event may be posted twice or not at all.
 #   edge     opens one bump PR per child, on a fresh release-train/bump-<hash> branch, once no parent is settling.
 #   merged   dispatches the child's own Release: Bump after its bump PR is merged.
 #   kickoff  in the 24 hours after the weekly epoch, dispatches Release: Bump of each repository with something
@@ -22,10 +28,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import time
 import tomllib
 import urllib.error
@@ -34,7 +37,6 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 KICKOFF_WEEKDAY = 0  # Monday
@@ -50,13 +52,14 @@ BUMP_POLL_S = 15.0
 CLOSED_PAGES = 5  # closed PRs are read newest update first, at most this many pages of 100
 
 BRANCH_PREFIX = "release-train/bump-"
+# The only refs the train creates, updates or deletes, and the only PR heads it opens (guard_branch).
+TRAIN_BRANCH = re.compile(re.escape(BRANCH_PREFIX) + r"[A-Za-z0-9._+-]{1,200}")
 BUMP_WORKFLOW = "release_bump.yml"
 PUBLISH_WORKFLOW = "release_publish.yml"
 SELF_WORKFLOW = "release_train.yml"
 DRY_SUFFIX = "(dry run)"
 KICKOFF_TITLE = "Release train kickoff"
 ERROR_TITLE = "release-train-error"
-OWED = re.compile(r"events owed since (\S+Z); ")
 ANNOUNCED_TITLE = "release-train-announced"  # message: "<key> #<number> <created_at>"
 ANNOUNCED = re.compile(r"(\w+) #(\d+) (\S+Z)")
 TOKEN = "CI_TOKEN"  # one token for every repository, in both organizations
@@ -65,13 +68,25 @@ CARGO_TOML = "rust-bindings/Cargo.toml"
 PYPROJECT = "pyproject.toml"
 LICENSES = "THIRD-PARTY-LICENSES.txt"
 LICENSE_SCRIPT = "bash scripts/check_third_party_licenses.sh --update"
-RUST_FILES = (CARGO_TOML, "Cargo.lock", LICENSES)
-CARGO_ABOUT = "0.9.3"
+CARGO_LOCK = "Cargo.lock"
+RUST_FILES = (CARGO_TOML, CARGO_LOCK, LICENSES)
 ORDER = ("rs", "model", "sessions", "cli", "wa")
 RELEASE_PR = re.compile(r"chore\(release\): (\d+\.\d+\.\d+)")
 VERSION_TAG = re.compile(r"\d+\.\d+\.\d+")
 CRATE_TAG = re.compile(r"(openjd-[a-z-]+)-v(\d+\.\d+\.\d+)")
-PRINT_TAG = re.compile(r"v?\d{1,9}\.\d{1,9}\.\d{1,9}(?:-[0-9A-Za-z.-]{1,60})?")
+# plan.json (written by the plan job, which runs third-party code): its limits. The largest THIRD-PARTY-LICENSES.txt
+# so far is 189 KiB; a file may be 4 times that, rounded up to a MiB.
+PLAN_SCHEMA = 1
+PLAN_FILE_MAX = 1 << 20
+PLAN_MAX = len(RUST_FILES) * PLAN_FILE_MAX + (1 << 20)
+PLAN_TEXT_MAX = 300  # an error string
+PLAN_VERSION = re.compile(r"\d{1,9}\.\d{1,9}\.\d{1,9}")
+PLAN_SHA = re.compile(r"[0-9a-f]{40}")
+PLAN_CAPPED = re.compile(r"(kickoff:(model|sessions|cli|wa)|rust:[0-9a-f]{8})")
+CRATES_IO = (
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+)
 # The Release: Bump step that runs `semantic-release --strict version` (in the shared reusable bump workflow), and
 # what that command prints when it exits 2 because nothing is releasable.
 VERSION_STEP = "NextSemver"
@@ -120,68 +135,43 @@ UPSTREAM: dict[str, tuple[str, str, str, str, str]] = {
 # key: the PR CI workflows whose failure on a bump PR is posted
 CQ = "Code Quality"
 CI: dict[str, str] = {"model": f"{CQ},Rust Quality", "sessions": CQ, "cli": CQ, "wa": CQ}
-CONFIG_KEYS = {"owners", "branches", "prereleases", "pypi", "title_prefix"}
-OWNER_NAME = re.compile(r"[A-Za-z0-9._-]+")
-BRANCH_NAME = re.compile(r"[A-Za-z0-9._/-]+")
 
 
-def config(text: str = "") -> Config:
-    """The train's repositories with upstream defaults, changed by the JSON object `text` (the RELEASE_TRAIN_CONFIG
-    variable): {"owners": {upstream owner: owner}, "branches": {repository name: branch}, "prereleases": bool,
-    "pypi": bool, "title_prefix": str}. Every key is optional. Anything else is a ValueError: an unknown key, an
-    owner or branch that is not a plain name, a flag that is not a JSON boolean."""
-    doc: Any = json.loads(text) if text.strip() else {}
-    if not isinstance(doc, dict):
-        raise ValueError("RELEASE_TRAIN_CONFIG must be a JSON object")
-    if set(doc) - CONFIG_KEYS:
-        raise ValueError(f"RELEASE_TRAIN_CONFIG takes an object with keys {sorted(CONFIG_KEYS)}")
-    owners: dict[str, str] = _names(doc, "owners", {OJD, AWSD}, OWNER_NAME)
-    branches: dict[str, str] = _names(
-        doc, "branches", {u[1] for u in UPSTREAM.values()}, BRANCH_NAME
-    )
+def _repos(owner: str | None = None, branch: str | None = None) -> dict[str, Repo]:
+    """The train's repositories: upstream, or every one under `owner` on `branch` (a set of forks)."""
     repos: dict[str, Repo] = {}
-    for key, (owner, name, branch, package, parents) in UPSTREAM.items():
+    for key, (up_owner, name, up_branch, package, parents) in UPSTREAM.items():
         up: tuple[str, ...] = tuple(filter(None, parents.split(",")))
         ci: tuple[str, ...] = tuple(filter(None, CI.get(key, "").split(",")))
-        branch = branches.get(name, branch)
-        repos[key] = Repo(key, owners.get(owner, owner), name, branch, package, up, ci)
-    flags: tuple[bool, bool] = (_flag(doc, "prereleases", False), _flag(doc, "pypi", True))
-    if not isinstance(prefix := doc.get("title_prefix", ""), str):
-        raise ValueError("RELEASE_TRAIN_CONFIG title_prefix must be a string")
-    return Config(repos, *flags, prefix)
+        repos[key] = Repo(key, owner or up_owner, name, branch or up_branch, package, up, ci)
+    return repos
 
 
-def _names(doc: Json, field: str, keys: set[str], name: re.Pattern[str]) -> dict[str, str]:
-    """`doc[field]`: an object from some of `keys` to names matching `name`, never holding `..`."""
-    value: Any = doc.get(field, {})
-    if not isinstance(value, dict):
-        raise ValueError(f"RELEASE_TRAIN_CONFIG {field} must be an object")
-    for k, v in value.items():
-        if k not in keys:
-            raise ValueError(
-                f"RELEASE_TRAIN_CONFIG {field} has unknown key {k!r}; known: {sorted(keys)}"
-            )
-        if not isinstance(v, str) or not name.fullmatch(v) or ".." in v:
-            raise ValueError(
-                f"RELEASE_TRAIN_CONFIG {field}.{k} must match {name.pattern} without '..'"
-            )
-    return value
+# The train's repositories, owners and branches are code, chosen by the repository the workflow runs in. Nothing a
+# repository variable or a workflow input says can point the train at other repositories.
+PROFILES: dict[str, Config] = {
+    "OpenJobDescription/.github": Config(_repos()),
+    # The fork test: forks of every repository, on their rt-ci branches, with prereleases as releases.
+    "seant-aws/openjd-dot-github": Config(
+        _repos("seant-aws", "rt-ci"), prereleases=True, pypi=False, title_prefix="[fork test] "
+    ),
+}
 
 
-def _flag(doc: Json, field: str, default: bool) -> bool:
-    value: Any = doc.get(field, default)
-    if not isinstance(value, bool):
-        raise ValueError(f"RELEASE_TRAIN_CONFIG {field} must be true or false")
-    return value
+def profile(repository: str) -> Config:
+    """The train's config for the repository the workflow runs in (GITHUB_REPOSITORY); any other is refused."""
+    if repository not in PROFILES:
+        raise ValueError(f"the release train runs only in {', '.join(sorted(PROFILES))}")
+    return PROFILES[repository]
 
 
-def crash_config(text: str) -> Config:
-    """The config for reporting a failed run: a malformed RELEASE_TRAIN_CONFIG (itself a likely cause of the failure)
-    falls back to the defaults, so the failure is still posted."""
-    try:
-        return config(text)
-    except ValueError:
-        return config()
+def guard_branch(branch: str) -> str:
+    """`branch` when it is a train branch (release-train/bump-*); a ValueError for anything else. Every ref the
+    train writes and every PR head it opens goes through here (Train.write), so a mistake in later code cannot
+    touch a default or release branch. It does not limit what a stolen token can do."""
+    if not TRAIN_BRANCH.fullmatch(branch) or ".." in branch:
+        raise ValueError(f"refused to write ref {branch!r}: not a {BRANCH_PREFIX}* branch")
+    return branch
 
 
 def parse_time(text: Any) -> datetime:
@@ -412,6 +402,7 @@ PR_TITLES = {
     "bump_ci_failed": "bump PR #{} needs a fix",
 }
 RS_REMINDER = "release-plz PR; close and reopen it to run CI"
+WAIT_RUST = "waiting for the plan job's Rust bump"
 
 
 @dataclass(frozen=True)
@@ -457,13 +448,15 @@ def _dry(run: Json) -> bool:
 
 
 def window(runs: list[Json], current_id: int, now: datetime) -> tuple[datetime, int | None]:
-    """S of W = (S, T]: the start of the newest earlier successful run that was not a dry run (capped at T-24h;
-    T-1h when there is none), and that run's id."""
+    """S of W = (S, T]: the start of the newest earlier run that ran (not skipped while the train was disabled,
+    not cancelled) and was not a dry run, whatever its result (capped at T-24h; T-1h when there is none), and that
+    run's id. A run that failed does not hold the window back: events it missed are not posted again.
+    """
     done: list[Json] = [
         r
         for r in runs
         if int(r["id"]) != current_id
-        and r.get("conclusion") == "success"
+        and r.get("conclusion") not in (None, "skipped", "cancelled")
         and not _dry(r)
         and parse_time(r["run_started_at"]) < now
     ]
@@ -514,116 +507,133 @@ def runner_only(jobs: list[Json]) -> bool:
     return seen
 
 
-def releasable(
-    code: int, out: str, err: str, exists: Callable[[str], bool], on_branch: Callable[[str], bool]
-) -> bool:
-    """`semantic-release version --print-tag`'s answer: releasable when the printed tag does not exist yet. A tag
-    that exists off this branch fails closed (releasing would reuse it, skipping could hide HEAD's changes).
+# -- plan.json: the plan job's results, untrusted -------------------------------------------------------------
+#
+# {schema, run_id, profile, epoch, kickoff: [{repo, head, releasable, error}], capped: [...],
+#  rust: {repo, head, crates: {crate: version}, files: {path: text}, licenses_error, error} | null}
+# The plan job runs repository and crates.io code, so this file may be written by hostile code: any violation
+# refuses all of it. A valid file is still only a claim about one head, used only when this job reads that head.
+
+PLAN_KEYS = {"schema", "run_id", "profile", "epoch", "kickoff", "rust", "capped"}
+KICKOFF_KEYS = {"repo", "head", "releasable", "error"}
+RUST_KEYS = {"repo", "head", "crates", "files", "licenses_error", "error"}
+
+
+class PlanError(ValueError):
+    pass
+
+
+def _keys(doc: Any, keys: set[str], what: str) -> Json:
+    if not isinstance(doc, dict) or set(doc) != keys:
+        raise PlanError(f"{what} must be an object with exactly the keys {sorted(keys)}")
+    return doc
+
+
+def _text(value: Any, what: str) -> str | None:
+    """An error string: None, or at most PLAN_TEXT_MAX printable characters."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > PLAN_TEXT_MAX or not value.isprintable():
+        raise PlanError(f"{what} must be null or at most {PLAN_TEXT_MAX} printable characters")
+    return value
+
+
+def _match(value: Any, pattern: re.Pattern[str], what: str) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise PlanError(f"{what} must match {pattern.pattern}")
+    return value
+
+
+def validate_plan(text: str, cfg: Config, profile_name: str, run_id: int) -> Json:
+    """plan.json when every rule holds, else a PlanError: the schema and keys, this run and profile, only this
+    profile's repositories, only the model's three Rust files within the size caps, plain versions and SHAs.
     """
-    if code != 0:
-        lines: list[str] = err.strip().splitlines()
+    if len(text.encode("utf-8", "replace")) > PLAN_MAX:
+        raise PlanError(f"plan.json is larger than {PLAN_MAX} bytes")
+    try:
+        doc: Json = _keys(json.loads(text), PLAN_KEYS, "plan.json")
+    except json.JSONDecodeError as e:
+        raise PlanError(f"plan.json is not JSON: {e.msg}") from None
+    if doc["schema"] != PLAN_SCHEMA or doc["profile"] != profile_name:
+        raise PlanError("plan.json is for another schema or profile")
+    if type(doc["run_id"]) is not int or doc["run_id"] != run_id:
+        raise PlanError("plan.json is from another run")
+    parse_time(_match(doc["epoch"], re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"), "epoch"))
+    if not isinstance(doc["kickoff"], list) or len(doc["kickoff"]) > len(ORDER):
+        raise PlanError("kickoff must be a list of at most one entry per repository")
+    for k in doc["kickoff"]:
+        _keys(k, KICKOFF_KEYS, "a kickoff entry")
+        if k["repo"] not in cfg.repos or k["repo"] == "rs":
+            raise PlanError("a kickoff entry names a repository outside this profile")
+        _match(k["head"], PLAN_SHA, "kickoff head")
+        if k["releasable"] not in (True, False, None):
+            raise PlanError("kickoff releasable must be true, false or null")
+        _text(k["error"], "kickoff error")
+    capped: Any = doc["capped"]
+    if not isinstance(capped, list) or len(capped) > len(ORDER) + 1:
+        raise PlanError("capped must be a short list")
+    for c in capped:
+        _match(c, PLAN_CAPPED, "a capped entry")
+    if (rust := doc["rust"]) is not None:
+        _keys(rust, RUST_KEYS, "rust")
+        if rust["repo"] != "model":
+            raise PlanError("rust names a repository other than model")
+        _match(rust["head"], PLAN_SHA, "rust head")
+        crates: Any = rust["crates"]
+        if not isinstance(crates, dict) or not crates or set(crates) - set(CRATES):
+            raise PlanError(f"rust crates must be some of {list(CRATES)}")
+        for v in crates.values():
+            _match(v, PLAN_VERSION, "a crate version")
+        files: Any = rust["files"]
+        if not isinstance(files, dict) or set(files) - set(RUST_FILES):
+            raise PlanError(f"rust files must be some of {list(RUST_FILES)}")
+        for path, body in files.items():
+            if not isinstance(body, str) or len(body.encode("utf-8", "replace")) > PLAN_FILE_MAX:
+                raise PlanError(f"{path} must be text of at most {PLAN_FILE_MAX} bytes")
+            try:
+                body.encode("utf-8")
+            except UnicodeEncodeError:
+                raise PlanError(f"{path} is not UTF-8") from None
+        _text(rust["licenses_error"], "licenses_error")
+        _text(rust["error"], "rust error")
+    return doc
+
+
+def read_plan(
+    path: str, result: str, cfg: Config, profile_name: str, run_id: int
+) -> tuple[Json | None, str]:
+    """(plan.json, the plan job's error or ""). A plan job that failed but wrote a valid file still has its entries
+    used; a file that breaks any rule is refused whole."""
+    error: str = "" if result == "success" else f"the plan job ended {result or 'without a result'}"
+    try:
+        with open(path, "rb") as f:
+            raw: bytes = f.read(PLAN_MAX + 1)
+    except OSError:
+        return None, error or "the plan job uploaded no plan.json"
+    try:
+        return validate_plan(raw.decode("utf-8"), cfg, profile_name, run_id), error
+    except (PlanError, UnicodeDecodeError) as e:
+        return None, f"plan.json refused: {e}"[:PLAN_TEXT_MAX]
+
+
+def check_lock(text: str, changed: dict[str, str]) -> None:
+    """The plan's Cargo.lock: TOML, each changed crate at its target version, every package from crates.io (or the
+    workspace itself). The rest of the lock diff is left to the person who reviews the bump PR."""
+    try:
+        packages: Any = tomllib.loads(text).get("package", [])
+    except tomllib.TOMLDecodeError:
+        raise RuntimeError(f"the plan job's {CARGO_LOCK} is not TOML") from None
+    if not isinstance(packages, list) or not all(isinstance(p, dict) for p in packages):
+        raise RuntimeError(f"the plan job's {CARGO_LOCK} has no package list")
+    for crate, version in changed.items():
+        if not any(p.get("name") == crate and p.get("version") == version for p in packages):
+            raise RuntimeError(f"the plan job's {CARGO_LOCK} does not hold {crate} {version}")
+    if bad := sorted(
+        {str(p["source"]) for p in packages if p.get("source", CRATES_IO[0]) not in CRATES_IO}
+    ):
         raise RuntimeError(
-            f"semantic-release exited {code}: {lines[-1][:300] if lines else 'no output'}"
+            f"the plan job's {CARGO_LOCK} has a source other than crates.io: {bad[0][:80]}"
         )
-    printed: list[str] = [line.strip() for line in out.splitlines() if line.strip()]
-    tag: str = printed[-1] if printed else ""
-    if not PRINT_TAG.fullmatch(tag):
-        raise RuntimeError(f"semantic-release printed no release tag ({tag[:80]!r})")
-    if exists(tag) and not on_branch(tag):
-        raise RuntimeError(
-            f"tag {tag} exists but is not on the release branch; resolve the tag by hand"
-        )
-    return not exists(tag)
-
-
-# -- tools run on a repository's code ---------------------------------------------------------------------------
-
-
-def _run(
-    args: list[str], cwd: Path | None = None, check: bool = True
-) -> subprocess.CompletedProcess[str]:
-    # Tools run on the repositories' own code without any token or webhook.
-    env: dict[str, str] = {
-        k: v for k, v in os.environ.items() if not re.search("TOKEN|WEBHOOK|^GIT_", k)
-    }
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    proc = subprocess.run(
-        args, cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=900
-    )
-    if check and proc.returncode != 0:
-        tail: list[str] = proc.stderr.strip().splitlines()
-        raise RuntimeError(
-            f"{Path(args[0]).name} {args[1]} failed: {tail[-1][:300] if tail else proc.returncode}"
-        )
-    return proc
-
-
-def _clone(repo: Repo, into: Path, full_history: bool) -> Path:
-    depth: list[str] = ["--filter=blob:none"] if full_history else ["--depth", "1"]
-    url: str = f"https://github.com/{repo.full}.git"
-    _run(["git", "clone", "--quiet", *depth, "--branch", repo.branch, url, str(into)])
-    return into
-
-
-def check_release(repo: Repo) -> bool:
-    """Whether the default branch holds a release by the repository's own semantic-release."""
-    with tempfile.TemporaryDirectory(prefix="release-train-") as tmp:
-        work: Path = _clone(repo, Path(tmp) / "repo", full_history=True)
-        venv: Path = Path(tmp) / "venv"
-        _run([sys.executable, "-m", "venv", str(venv)])
-        pip, release = str(venv / "bin" / "pip"), str(venv / "bin" / "semantic-release")
-        _run([pip, "install", "--quiet", "-r", str(work / "requirements-release.txt")])
-        proc = _run([release, "version", "--print-tag"], work, check=False)
-
-        def git(*args: str) -> bool:
-            return _run(["git", *args], work, check=False).returncode == 0
-
-        return releasable(
-            proc.returncode,
-            proc.stdout,
-            proc.stderr,
-            lambda t: git("rev-parse", "--quiet", "--verify", f"refs/tags/{t}^{{commit}}"),
-            lambda t: git("merge-base", "--is-ancestor", f"refs/tags/{t}", "HEAD"),
-        )
-
-
-def rust_bump(repo: Repo, crates: dict[str, str]) -> dict[str, str]:
-    """The bindings' Cargo.toml, Cargo.lock and THIRD-PARTY-LICENSES.txt with `crates` (name -> version) moved:
-    each requirement set, `cargo update -p` per crate, then the license file regenerated. The license script
-    builds the wheel, so bindings that do not compile against the new crates leave the license file out (with
-    a warning): the bump PR still opens and shows the break in its CI."""
-    with tempfile.TemporaryDirectory(prefix="release-train-") as tmp:
-        work: Path = _clone(repo, Path(tmp) / "repo", full_history=False)
-        text: str = (work / CARGO_TOML).read_text(encoding="utf-8")
-        for crate, version in crates.items():
-            text = set_cargo(text, crate, version)
-        (work / CARGO_TOML).write_text(text, encoding="utf-8")
-        for crate in crates:
-            _run(["cargo", "update", "--quiet", "-p", crate], work)
-        if shutil.which("cargo-about") is None:
-            # The cargo-about binary needs the cli feature.
-            _run(
-                [
-                    "cargo",
-                    "install",
-                    "--quiet",
-                    "cargo-about",
-                    "--version",
-                    CARGO_ABOUT,
-                    "--locked",
-                    "--features",
-                    "cli",
-                ]
-            )
-        files: tuple[str, ...] = RUST_FILES
-        try:
-            _run(LICENSE_SCRIPT.split(), work)
-        except RuntimeError as e:
-            print(
-                f"::warning title=release-train-licenses::{repo.name}: {LICENSES} not regenerated: {e}"
-            )
-            files = (CARGO_TOML, "Cargo.lock")
-        return {rel: (work / rel).read_text(encoding="utf-8") for rel in files}
 
 
 # -- the train --------------------------------------------------------------------------------------------------
@@ -657,8 +667,12 @@ class Train:
     kickoff_now: bool = False
     now: Callable[[], datetime] = _now
     sleep: Callable[[float], None] = time.sleep
-    check: Callable[[Repo], bool] = check_release
-    bump_rust: Callable[[Repo, dict[str, str]], dict[str, str]] = rust_bump
+    # The plan job's view (release_train_plan.py): it only reads, with this workflow's GITHUB_TOKEN, and decides
+    # what to check or build for the train job. Where it cannot know (another repository's job log, the token's
+    # user) it guesses the way that checks more, never less, so the train job is never a poll late.
+    plan_side: bool = False
+    planned: Json | None = None  # the train job's validated plan.json
+    plan_error: str = ""
     T: datetime = field(default_factory=_now)
     S: datetime = field(default_factory=_now)
     E: datetime = field(default_factory=_now)
@@ -742,7 +756,7 @@ class Train:
 
     def is_release_pr(self, key: str, pr: Json) -> bool:
         if key == "rs":
-            return str(pr["head"]["ref"]).startswith("release-plz-")
+            return str(pr["head"]["ref"]).startswith("release-plz-") and self._own_pr(key, pr)
         return bool(RELEASE_PR.fullmatch(str(pr["title"]))) and self._own_pr(key, pr)
 
     def release_pr_open(self, key: str) -> bool:
@@ -865,8 +879,9 @@ class Train:
                     return False
             return bool(failed)
         except ApiError as e:
+            # The plan job cannot read other repositories' job logs: it guesses a no-op, which holds less.
             self.say(f"{key}: cannot read Release: Bump run {run_id} ({e}); treated as not a no-op")
-            return False
+            return self.plan_side
 
     def settling(self, key: str) -> bool:
         if key == "rs":
@@ -901,13 +916,36 @@ class Train:
         return self._user
 
     def human_touched(self, key: str, pr: Json) -> bool:
-        login: str = self.user(key)["login"]
+        """Whether anyone but the train changed `pr`: anything except exactly one commit whose author and committer
+        are both the train's user (an amend or rebase keeps the author but changes the committer).
+        """
+        # The plan job has no token user; the PR's opener stands in (the train opened its own PRs).
+        login: Any = (
+            (pr.get("user") or {}).get("login") if self.plan_side else self.user(key)["login"]
+        )
         commits: list[Json] = self.get(key, f"/pulls/{pr['number']}/commits?per_page=100")
-        return any(str((c.get("author") or {}).get("login", "")) != login for c in commits)
+        return (
+            not login
+            or len(commits) != 1
+            or any(
+                (commits[0].get(who) or {}).get("login") != login for who in ("author", "committer")
+            )
+        )
 
     # -- writes --
 
     def write(self, key: str, what: str, method: str, path: str, body: Any = None) -> Any:
+        """Every write the train sends to a repository. A ref (create, update, delete) or a new PR's head that is
+        not a train branch is refused before anything is sent (guard_branch)."""
+        if path.startswith("/git/refs"):
+            ref: str = (
+                str((body or {}).get("ref", "")) if method == "POST" else path[len("/git/") :]
+            )
+            if not ref.startswith("refs/heads/"):
+                raise ValueError(f"refused to write {ref!r}: not a branch")
+            guard_branch(ref[len("refs/heads/") :])
+        if method == "POST" and path == "/pulls":
+            guard_branch(str(body["head"]))
         if self.dry:
             return self.say(f"{key}: dry run, would {what}")
         self.say(f"{key}: {what}")
@@ -948,21 +986,52 @@ class Train:
         sessions, model = _clause(tgt["openjd-sessions"], "=="), _clause(tgt["openjd-model"], ">=")
         return f"chore(deps): bump openjd-sessions to {sessions} and openjd-model to {model}"
 
-    def open_bump_pr(self, key: str, tgt: dict[str, str]) -> Json:
-        """A fresh branch from the base head with one commit of only the pin files, and its PR."""
+    def head(self, key: str) -> str:
+        """The default branch's head commit now."""
+        return str(self.get(key, f"/git/ref/heads/{self.repo(key).branch}")["object"]["sha"])
+
+    def rust_files(self, head: str, changed: dict[str, str]) -> dict[str, str] | None:
+        """The plan job's Cargo.toml, Cargo.lock and THIRD-PARTY-LICENSES.txt for `changed` at `head`, checked
+        against what this job reads at `head`; None when the plan has none for exactly these (wait a poll).
+        """
+        rust: Json | None = (self.planned or {}).get("rust")
+        if rust is None or rust["head"] != head or rust["crates"] != changed:
+            self.say("model: no Rust bump from the plan job for this head and these crates")
+            return None
+        if rust["error"]:
+            raise RuntimeError(f"the plan job's Rust bump failed: {rust['error']}")
+        files: dict[str, str] = dict(rust["files"])
+        cargo: str = self.content("model", CARGO_TOML, head)
+        for crate, version in changed.items():
+            cargo = set_cargo(cargo, crate, version)
+        if files.get(CARGO_TOML) != cargo:
+            raise RuntimeError(f"the plan job's {CARGO_TOML} is not the pin change alone")
+        check_lock(files.get(CARGO_LOCK, ""), changed)
+        if rust["licenses_error"]:
+            self.say(f"model: {LICENSES} not regenerated: {rust['licenses_error']}")
+            files.pop(LICENSES, None)
+        return files
+
+    def open_bump_pr(self, key: str, tgt: dict[str, str]) -> Json | None:
+        """A fresh branch from the base head with one commit of only the pin files, and its PR. The head is read
+        first and used for the pins, the files and the parent, so a concurrent merge is never reverted. None when
+        the model's Rust files are not ready (the plan job has not built them for this head)."""
         r: Repo = self.repo(key)
         branch: str = branch_name(tgt)
-        if self.branch_exists(key, branch):
-            self.delete_branch(key, branch)  # a partial step of an earlier run
-        current: dict[str, str] = self.pins(key, r.branch)
+        head: str = self.head(key)
+        current: dict[str, str] = self.pins(key, head)
         changed: dict[str, str] = {n: v for n, v in tgt.items() if v != current.get(n)}
         if key == "model":
-            files: dict[str, str] = self.bump_rust(r, changed)
+            if (rust := self.rust_files(head, changed)) is None:
+                return None
+            files: dict[str, str] = rust
         else:
-            text: str = self.content(key, PYPROJECT, r.branch)
+            text: str = self.content(key, PYPROJECT, head)
             for name, spec in changed.items():
                 text = set_python(text, name, spec)
             files = {PYPROJECT: text}
+        if self.branch_exists(key, branch):
+            self.delete_branch(key, branch)  # a partial step of an earlier run
         title: str = self.title(key, tgt, list(changed))
         body: str = "The release train moves these pins to the newest parent releases:\n\n"
         body += "\n".join(f"- `{n}`: `{current.get(n, '')}` -> `{v}`" for n, v in changed.items())
@@ -976,10 +1045,8 @@ class Train:
             paths: str = ", ".join(sorted(files))
             self.say(f"{key}: dry run, would open {branch} from {r.branch}: {title} ({paths})")
             return {"number": 0, "head": {"ref": branch}}
-        call, base = self.api(TOKEN), f"/repos/{r.full}"
         login: str = str(self.user(key)["login"])
         email: str = f"{self.user(key)['id']}+{login}@users.noreply.github.com"
-        head: str = str(self.get(key, f"/git/ref/heads/{r.branch}")["object"]["sha"])
         tree: Json = {"base_tree": self.get(key, f"/git/commits/{head}")["tree"]["sha"]}
         tree["tree"] = [
             {"path": p, "mode": "100644", "type": "blob", "content": files[p]}
@@ -991,11 +1058,12 @@ class Train:
             "parents": [head],
             "author": {"name": login, "email": email},
         }
-        commit["tree"] = call("POST", f"{base}/git/trees", tree)["sha"]
-        sha: str = call("POST", f"{base}/git/commits", commit)["sha"]
-        call("POST", f"{base}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+        commit["tree"] = self.write(key, "create the tree", "POST", "/git/trees", tree)["sha"]
+        sha: str = self.write(key, f"commit on {head[:12]}", "POST", "/git/commits", commit)["sha"]
+        ref: Json = {"ref": f"refs/heads/{branch}", "sha": sha}
+        self.write(key, f"create branch {branch}", "POST", "/git/refs", ref)
         pr: Json = {"title": title, "head": branch, "base": r.branch, "body": body}
-        pr = call("POST", f"{base}/pulls", pr)
+        pr = self.write(key, f"open a PR from {branch}", "POST", "/pulls", pr)
         self.say(f"{key}: opened #{pr['number']} {title}")
         self.st(key).open_prs.append(pr)  # so the rest of this run sees its branch in use
         self.st(key).busy = True
@@ -1050,13 +1118,15 @@ class Train:
             path: str = f"/pulls?state=closed&head={self.repo(key).owner}:{branch}&per_page=100"
             if any(not p.get("merged_at") and self._own_pr(key, p) for p in self.get(key, path)):
                 return f"{branch} was declined by a human"
-            new: Json = self.open_bump_pr(key, tgt)
+            if (new := self.open_bump_pr(key, tgt)) is None:
+                return WAIT_RUST
             return "dry run" if self.dry else f"opened #{new['number']}"
         if self.pins(key, str(pr["head"]["sha"])) == tgt:
             self.close_others(key, pr, f"superseded by #{pr['number']}")
             return f"#{pr['number']} is current"
         if not self.human_touched(key, pr):
-            new = self.open_bump_pr(key, tgt)
+            if (new := self.open_bump_pr(key, tgt)) is None:
+                return WAIT_RUST
             self.close(key, pr, f"superseded by #{new['number']}")
             self.close_others(key, pr, f"superseded by #{new['number']}")
             return f"superseded #{pr['number']} by #{new['number']}"
@@ -1088,6 +1158,36 @@ class Train:
         self.dispatch(key)
         return f"dispatched Release: Bump for merged #{m['number']}"
 
+    def kickoff_due(self, key: str) -> bool:
+        """Within 24 hours of the epoch, nothing released or bumped since it, and not busy in this run."""
+        st: State = self.st(key)
+        return not (
+            key == "rs"
+            or self.T > self.E + KICKOFF_TTL
+            or st.busy
+            or any(parse_time(x["published_at"]) >= self.E for x in st.releases)
+            or any(parse_time(x["created_at"]) >= self.E for x in st.bump_runs)
+        )
+
+    def kickoff_hold(self, key: str) -> str:
+        """Why the kickoff waits for `key` ("" when it does not): a parent settles or its own bump is pending."""
+        waiting: list[str] = sorted(a for a in self.ancestors(key) - {"rs"} if self.settling(a))
+        own: bool = bool(self.repo(key).parents) and (
+            self.targets(key) is not None or self.open_train_pr(key) is not None
+        )
+        return ", ".join(waiting) or ("own bump pending" if own else "")
+
+    def check(self, key: str) -> bool | None:
+        """The plan job's kickoff check for the head `key` has now: releasable or not, None when it has no answer
+        for this head (wait a poll); a check that failed raises its error."""
+        head: str = self.head(key)
+        for k in (self.planned or {}).get("kickoff", []):
+            if k["repo"] == key and k["head"] == head:
+                if k["error"]:
+                    raise RuntimeError(f"kickoff check: {k['error']}")
+                return bool(k["releasable"])
+        return None
+
     def kickoff(self, key: str) -> str:
         st: State = self.st(key)
         if key == "rs":
@@ -1095,21 +1195,14 @@ class Train:
             if self.in_w(self.E) and pr is not None:
                 self.post_pr("release_pr_opened", "rs", pr, "", RS_REMINDER)
             return ""
-        if (
-            self.T > self.E + KICKOFF_TTL
-            or st.busy
-            or any(parse_time(x["published_at"]) >= self.E for x in st.releases)
-            or any(parse_time(x["created_at"]) >= self.E for x in st.bump_runs)
-        ):
+        if not self.kickoff_due(key):
             return ""
-        waiting: list[str] = sorted(a for a in self.ancestors(key) - {"rs"} if self.settling(a))
-        own: bool = bool(self.repo(key).parents) and (
-            self.targets(key) is not None or self.open_train_pr(key) is not None
-        )
-        if waiting or own:
+        if hold := self.kickoff_hold(key):
             self.held.add(key)
-            return f"kickoff held ({', '.join(waiting) or 'own bump pending'})"
-        if not self.check(self.repo(key)):
+            return f"kickoff held ({hold})"
+        if (ok := self.check(key)) is None:
+            return "kickoff: waiting for the plan job's check"
+        if not ok:
             return "kickoff: nothing releasable"
         self.dispatch(key)
         return "kickoff dispatched Release: Bump"
@@ -1287,35 +1380,29 @@ class Train:
 
     # -- errors --
 
-    def prev_errors(self, notes: list[Json]) -> dict[str, datetime | None]:
-        """The repositories the S run annotated as failing, each with the start of the window whose events it
-        still owes (None when only its actions failed, so its events were posted)."""
-        out: dict[str, datetime | None] = {}
-        for note in notes:
-            if note.get("title") == ERROR_TITLE:
-                key, _, rest = str(note.get("message", "")).partition(": ")
-                owed: re.Match[str] | None = OWED.match(rest)
-                out[key] = parse_time(owed.group(1)) if owed else None
-        return out
+    def prev_errors(self, notes: list[Json]) -> set[str]:
+        """The error keys (repositories, plan, plan:capped) the S run's train job annotated as failing."""
+        return {
+            str(note.get("message", "")).partition(": ")[0]
+            for note in notes
+            if note.get("title") == ERROR_TITLE
+        }
 
-    def error(
-        self, errors: dict[str, str], key: str, e: Exception, owed: datetime | None = None
-    ) -> None:
-        """Annotate the run with `key`'s error; the annotation is how the next run knows it was failing and, when
-        its events could not be read, from when the next run must post them."""
+    def error(self, errors: dict[str, str], key: str, e: Exception) -> None:
+        """Annotate the run with `key`'s error; the annotation is how the next run knows it was failing."""
         errors[key] = f"{type(e).__name__}: {e}".replace("\n", " ")[:500]
-        since: str = "" if owed is None else f"events owed since {_iso(owed)}; "
-        print(f"::warning title={ERROR_TITLE}::{key}: {since}{errors[key]}")
-        self.log.append(f"{key}: ERROR {since}{errors[key]}")
+        print(f"::warning title={ERROR_TITLE}::{key}: {errors[key]}")
+        self.log.append(f"{key}: ERROR {errors[key]}")
 
     def keepalive(self) -> None:
         """Re-enable this workflow (a no-op while it is enabled): GitHub disables a scheduled workflow after 60 days
-        without repository activity. A token that may not do it gets a warning, never a Slack post.
+        without repository activity. The job's GITHUB_TOKEN has actions: write for it, so CI_TOKEN needs no access
+        to this repository. A token that may not do it gets a warning, never a Slack post.
         """
         if self.dry:
             return self.say(f"dry run, would re-enable {SELF_WORKFLOW}")
         try:
-            self.api(TOKEN)(
+            self.api("GITHUB_TOKEN")(
                 "PUT", f"/repos/{self.own_repo}/actions/workflows/{SELF_WORKFLOW}/enable"
             )
             self.say(f"re-enabled {SELF_WORKFLOW} (keepalive)")
@@ -1325,45 +1412,57 @@ class Train:
 
     # -- one run --
 
-    def notes(self, run_id: int | None) -> list[Json]:
-        """The annotations of one of this workflow's runs (none for no run)."""
+    def notes(self, run_id: int | None, job: str = "train") -> list[Json]:
+        """The annotations of one job of one of this workflow's runs (none for no run). The train job reads only its
+        own job's: the plan job runs third-party code, which can print any annotation."""
         if run_id is None:
             return []
         own, base = self.api("GITHUB_TOKEN"), f"/repos/{self.own_repo}"
         out: list[Json] = []
-        for job in own("GET", f"{base}/actions/runs/{run_id}/jobs?per_page=100")["jobs"]:
-            out += own("GET", f"{base}/check-runs/{job['id']}/annotations?per_page=100")
+        for j in own("GET", f"{base}/actions/runs/{run_id}/jobs?per_page=100")["jobs"]:
+            if j.get("name") == job:
+                out += own("GET", f"{base}/check-runs/{j['id']}/annotations?per_page=100")
         return out
 
     def own_runs(self, query: str) -> list[Json]:
         path: str = f"/repos/{self.own_repo}/actions/workflows/{SELF_WORKFLOW}/runs?{query}"
         return list(self.api("GITHUB_TOKEN")("GET", path)["workflow_runs"])
 
-    def run(self) -> int:
-        """One poll. Only a failure to read this workflow's own runs fails the run (the window then stays put)."""
+    def start(self) -> tuple[list[Json], int | None]:
+        """Read this workflow's runs and set T, S and E; the runs and the S run's id."""
         runs: list[Json] = self.own_runs("per_page=100")
         own: list[Json] = [r for r in runs if int(r["id"]) == self.run_id]
         self.T = parse_time(own[0]["run_started_at"]) if own else self.now()
         self.S, s_run = window(runs, self.run_id, self.T)
         self.E = epoch(runs, self.T, self.kickoff_now)
+        return runs, s_run
+
+    def run(self) -> int:
+        """One poll. Only a failure to read this workflow's own runs fails the run (the window then stays put)."""
+        _, s_run = self.start()
         self.say(
             f"Window ({_iso(self.S)}, {_iso(self.T)}], epoch {_iso(self.E)}{', dry run' if self.dry else ''}"
         )
         notes: list[Json] = self.notes(s_run)
         self.announced = self.prev_announced(notes)
-        prev: dict[str, datetime | None] = self.prev_errors(notes)
+        prev: set[str] = self.prev_errors(notes)
         self.say(f"Previously failing: {', '.join(sorted(prev)) or 'none'}")
         errors: dict[str, str] = {}
-        S: datetime = self.S
+        if self.planned and self.planned["epoch"] != _iso(self.E):
+            self.plan_error = self.plan_error or "plan.json is for another epoch"
+            self.planned = None
+        if self.plan_error:  # the model Rust bump and the kickoff dispatches wait for a good plan
+            self.error(errors, "plan", RuntimeError(self.plan_error))
+        if capped := (self.planned or {}).get("capped"):
+            why: str = (
+                f"{', '.join(capped)} reached the attempt cap; dispatch the workflow with retry"
+            )
+            self.error(errors, "plan:capped", RuntimeError(why))
         for key in ORDER:
-            # A repository whose events could not be read in earlier runs posts them now (within a day).
-            owed: datetime | None = prev.get(key)
-            self.S = max(min(owed, S), self.T - WINDOW_CAP) if owed else S
             try:
                 self.notify_observed(key)
             except Exception as e:  # noqa: BLE001 - one repository's error never stops the others
-                self.error(errors, key, e, owed=self.S)
-        self.S = S
+                self.error(errors, key, e)
         for key in ORDER:
             if key in errors:
                 continue  # its state could not be read
@@ -1379,7 +1478,8 @@ class Train:
         self.carry_announced()
         link: str = f"https://github.com/{self.own_repo}/actions/runs/{self.run_id}"
         for key in sorted(errors.keys() - prev):
-            full, why = self.repo(key).full, errors[key][:300]
+            full: str = self.repo(key).full if key in self.cfg.repos else self.own_repo
+            why = errors[key][:300]
             title: str = f"{full}: the release train failed"
             self.post("workflow_error", full, title, "", "failed", why, link)
         if self.in_w(self.E) and self.T <= self.E + KICKOFF_TTL and not errors and not self.acted():
@@ -1426,9 +1526,17 @@ def main(argv: list[str]) -> int:
 
     dry: bool = env.get("RT_DRY_RUN") == "true"
     crash: bool = argv[1:] == ["crash"]
-    cfg: Config = (crash_config if crash else config)(env.get("RELEASE_TRAIN_CONFIG", ""))
+    cfg: Config = profile(env["GITHUB_REPOSITORY"])
     train: Train = Train(cfg, api, Registry(), dry)
     train.own_repo, train.run_id = env["GITHUB_REPOSITORY"], int(env["GITHUB_RUN_ID"])
+    if not crash:
+        train.planned, train.plan_error = read_plan(
+            env.get("RT_PLAN_FILE", "plan.json"),
+            env.get("RT_PLAN_RESULT", ""),
+            cfg,
+            train.own_repo,
+            train.run_id,
+        )
     train.kickoff_now = env.get("RT_KICKOFF") == "true"
     hook, action_hook = env.get("SLACK_WEBHOOK_URL", ""), env.get("SLACK_WEBHOOK_URL_ACTION", "")
     train.hooks = Webhooks(hook, action_hook)

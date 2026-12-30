@@ -1,15 +1,20 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 #
-# Tests of release_train.py against an in-memory GitHub, PyPI, crates.io and Slack.
+# Tests of release_train.py and release_train_plan.py against an in-memory GitHub, PyPI, crates.io and Slack.
+# Each poll runs the plan job's code, then the train job's code on the plan.json it wrote.
 # Run from .github/scripts with: python -m pytest
 from __future__ import annotations
 
+import ast
 import base64
+import contextlib
 import io
+import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -17,9 +22,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).parent))
 import release_train as rt  # noqa: E402
+import release_train_plan as rtp  # noqa: E402
+
+HERE: Path = Path(__file__).parent
+WORKFLOW: Path = HERE.parents[1] / ".github" / "workflows" / "release_train.yml"
 
 T: datetime = datetime(2026, 12, 16, 3, 7, tzinfo=UTC)  # a Wednesday
 OLD: datetime = T - timedelta(days=10)
@@ -30,6 +40,17 @@ CLI: str = "OpenJobDescription/openjd-cli"
 WA: str = "aws-deadline/deadline-cloud-worker-agent"
 RS: str = "OpenJobDescription/openjd-rs"
 BOT: str = "train-bot"
+BASE: str = "1" * 40  # every default branch's head
+CRATES_IO: str = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def lock(crates: dict[str, str]) -> str:
+    """A Cargo.lock with the bindings and `crates` from crates.io."""
+    text: str = '[[package]]\nname = "openjd-python"\nversion = "0.9.0"\n'
+    for c, v in sorted(crates.items()):
+        text += f'\n[[package]]\nname = "{c}"\nversion = "{v}"\nsource = "{CRATES_IO}"\n'
+    return text
+
 
 CARGO: str = """[dependencies]
 openjd-expr = "0.18.1"
@@ -80,6 +101,7 @@ def pr(
         "merged_at": iso(merged) if merged else None,
         "merge_commit_sha": f"m{number}",
         "head": {"ref": ref, "sha": sha, "repo": {"full_name": full}},
+        "user": {"login": BOT},
     }
 
 
@@ -115,13 +137,18 @@ class Hub:
                 "releases": [release(tag, OLD)] if tag else [],
                 "pulls": [],
                 "runs": {},
-                "files": {(b, p): t for p, t in files.items() for b in ("mainline", "head1")},
-                "refs": {"mainline": "base1", "main": "base1"},
+                "files": {(b, p): t for p, t in files.items() for b in ("mainline", BASE, "head1")},
+                "refs": {"mainline": BASE, "main": BASE},
             }
         self.data[SESSIONS]["files"][("0.15.0", "pyproject.toml")] = SESSIONS_PY
         # this workflow's runs, newest first: the current run, then the previous one
         self.own_runs: list[dict[str, Any]] = [run(100, T, ""), run(99, T - timedelta(minutes=10))]
-        self.annotations: dict[int, list[dict[str, str]]] = {}  # by run id
+        self.annotations: dict[int, list[dict[str, str]]] = (
+            {}
+        )  # by job id: run id * 10 + 1 (plan), + 2 (train)
+        self.plan_out: str = ""  # what the current run's plan job printed
+        self.plan_result: str = "success"
+        self.commits: dict[int, list[dict[str, Any]]] = {}  # by PR number; default one bot commit
         self.bump_opens: dict[str, dict[str, Any]] = {}  # the release PR a dispatched Bump opens
         self.fail: dict[str, int] = {}  # path regex -> HTTP status raised for a GET
         self.writes: list[tuple[str, str, Any]] = []
@@ -174,7 +201,8 @@ class Hub:
             text: str = d["files"][c.group(2), c.group(1)]
             return {"content": base64.b64encode(text.encode()).decode()}
         if c := re.fullmatch(r"/pulls/(\d+)/commits.*", rest):
-            return [{"author": {"login": BOT}}]
+            bot: dict[str, Any] = {"author": {"login": BOT}, "committer": {"login": BOT}}
+            return self.commits.get(int(c.group(1)), [bot])
         if c := re.fullmatch(r"/git/ref/heads/(.+)", rest):
             if c.group(1) not in d["refs"]:
                 raise rt.ApiError(404, "no ref")
@@ -195,7 +223,13 @@ class Hub:
 
     def own(self, rest: str) -> Any:
         if c := re.fullmatch(r"/actions/runs/(\d+)/jobs.*", rest):
-            return {"jobs": [{"id": int(c.group(1))}]}
+            rid: int = int(c.group(1))
+            return {
+                "jobs": [
+                    {"id": rid * 10 + 1, "name": "plan"},
+                    {"id": rid * 10 + 2, "name": "train"},
+                ]
+            }
         if c := re.fullmatch(r"/check-runs/(\d+)/annotations.*", rest):
             return self.annotations.get(int(c.group(1)), [])
         return {"workflow_runs": self.own_runs}
@@ -238,6 +272,32 @@ DEFAULT_HOOK: str = "https://hooks.example/default-secret"
 ACTION_HOOK: str = "https://hooks.example/action-secret"
 
 
+class Killed(BaseException):
+    """The plan job's tool ran past the job's timeout: the job dies there."""
+
+
+def fake_rust(r: rt.Repo, crates: dict[str, str], head: str) -> tuple[dict[str, str], str | None]:
+    """What cargo would write for the Hub's Cargo.toml."""
+    cargo: str = CARGO
+    for crate, version in crates.items():
+        cargo = rt.set_cargo(cargo, crate, version)
+    return {rt.CARGO_TOML: cargo, rt.CARGO_LOCK: lock(crates), rt.LICENSES: "licenses"}, None
+
+
+def train(hub: Hub, reg: Reg | None = None, **kw: Any) -> rt.Train:
+    """The train job's Train, with no plan."""
+    return rt.Train(
+        rt.PROFILES[OWN],
+        hub.api,
+        reg or Reg(),
+        own_repo=OWN,
+        run_id=int(hub.own_runs[0]["id"]),
+        now=lambda: T,
+        sleep=lambda s: None,
+        **kw,
+    )
+
+
 def make(
     hub: Hub,
     reg: Reg | None = None,
@@ -245,24 +305,25 @@ def make(
     dry: bool = False,
     kickoff: bool = False,
     check: Callable[[rt.Repo], bool] = lambda r: False,
+    bump: rtp.Bump = fake_rust,
+    retry: bool = False,
     server: SlackServer | None = None,
 ) -> rt.Train:
-    def rust(r: rt.Repo, c: dict[str, str]) -> dict[str, str]:
-        return {f: f"{f} {c}" for f in rt.RUST_FILES}
-
-    return rt.Train(
-        rt.config(),
-        hub.api,
-        reg or Reg(),
-        dry=dry,
-        bump_rust=rust,
-        own_repo=OWN,
-        run_id=int(hub.own_runs[0]["id"]),
-        kickoff_now=kickoff,
-        now=lambda: T,
-        sleep=lambda s: None,
-        check=check,
-        hooks=rt.Webhooks(DEFAULT_HOOK, ACTION_HOOK, opener=server or SlackServer()),
+    """One poll's train job, after its plan job ran (with `check` and `bump` as the tools) and wrote plan.json.
+    A plan that dies (Killed) leaves the plan.json it had written, as the upload step does."""
+    side: rt.Train = train(hub, reg, dry=dry, kickoff_now=kickoff, plan_side=True)
+    result: str = "success"
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
+        path: Path = Path(tmp) / "plan.json"
+        try:
+            rtp.plan(side, retry, lambda r, head: check(r), bump, path)
+        except Killed:
+            result = "cancelled"
+        planned, error = rt.read_plan(str(path), result, rt.PROFILES[OWN], OWN, side.run_id)
+    hub.plan_out, hub.plan_result = out.getvalue(), result
+    hooks: rt.Webhooks = rt.Webhooks(DEFAULT_HOOK, ACTION_HOOK, opener=server or SlackServer())
+    return train(
+        hub, reg, dry=dry, kickoff_now=kickoff, hooks=hooks, planned=planned, plan_error=error
     )
 
 
@@ -270,12 +331,41 @@ def events(train: rt.Train) -> list[tuple[str, str]]:
     return [(b["event"], b["repo"]) for b in train.sent]
 
 
-def next_run(hub: Hub, out: str, minutes: int) -> None:
-    """The current run succeeded with the annotations it printed in `out`; the next starts `minutes` after T."""
-    done: dict[str, Any] = {**hub.own_runs[0], "status": "completed", "conclusion": "success"}
-    notes = re.findall(r"^::\w+ title=([\w-]+)::(.*)$", out, re.M)
-    hub.annotations[done["id"]] = [{"title": t, "message": m} for t, m in notes]
-    hub.own_runs = [run(done["id"] + 1, T + timedelta(minutes=minutes), ""), done]
+def notes_of(out: str) -> list[dict[str, str]]:
+    return [
+        {"title": t, "message": m}
+        for t, m in re.findall(r"^::\w+ title=([\w-]+)::(.*)$", out, re.M)
+    ]
+
+
+def next_run(hub: Hub, out: str, minutes: int, conclusion: str = "success") -> None:
+    """The current run ended with the annotations its train job printed in `out` (and its plan job in
+    hub.plan_out); the next starts `minutes` after T."""
+    done: dict[str, Any] = {**hub.own_runs[0], "status": "completed", "conclusion": conclusion}
+    hub.annotations[done["id"] * 10 + 1] = notes_of(hub.plan_out)
+    hub.annotations[done["id"] * 10 + 2] = notes_of(out)
+    hub.own_runs = [
+        run(done["id"] + 1, T + timedelta(minutes=minutes), ""),
+        done,
+        *hub.own_runs[1:],
+    ]
+
+
+def polls(
+    hub: Hub, capsys: pytest.CaptureFixture[str], n: int, start: int = 1, **kw: Any
+) -> list[rt.Train]:
+    """`n` polls 10 minutes apart; a poll whose train job raised ends failed."""
+    out: list[rt.Train] = []
+    for i in range(n):
+        t: rt.Train = make(hub, **kw)
+        try:
+            t.run()
+            ended: str = "success" if hub.plan_result == "success" else "failure"
+        except (RuntimeError, rt.ApiError):
+            ended = "failure"
+        out.append(t)
+        next_run(hub, capsys.readouterr().out, 10 * (start + i), ended)
+    return out
 
 
 # -- pins -------------------------------------------------------------------------------------------------------
@@ -335,9 +425,9 @@ def test_every_repository_in_both_organizations_is_called_with_ci_token() -> Non
 
 
 def test_model_bump_pr_opens_with_cargo_files_when_the_licenses_cannot_be_regenerated(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def clone(repo: rt.Repo, into: Path, full_history: bool) -> Path:
+    def clone(repo: rt.Repo, into: Path, full_history: bool, head: str) -> Path:
         (into / "rust-bindings").mkdir(parents=True)
         (into / rt.CARGO_TOML).write_text(CARGO, encoding="utf-8")
         (into / "Cargo.lock").write_text("lock", encoding="utf-8")
@@ -347,17 +437,15 @@ def test_model_bump_pr_opens_with_cargo_files_when_the_licenses_cannot_be_regene
         if args[0] == "bash":
             raise RuntimeError("bash scripts/check_third_party_licenses.sh failed: wheel build")
         if args[:2] == ["cargo", "update"] and cwd:
-            (cwd / "Cargo.lock").write_text("updated lock", encoding="utf-8")
+            (cwd / "Cargo.lock").write_text(lock({"openjd-sessions": "0.13.0"}), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    monkeypatch.setattr(rt, "_clone", clone)
-    monkeypatch.setattr(rt, "_run", tool)
+    monkeypatch.setattr(rtp, "_clone", clone)
+    monkeypatch.setattr(rtp, "_run", tool)
     monkeypatch.setattr(shutil, "which", lambda name: "/bin/cargo-about")
     hub, reg = Hub(), Reg()
     reg.crates["openjd-sessions"] = "0.13.0"
-    train = make(hub, reg)
-    train.bump_rust = rt.rust_bump
-    train.run()
+    make(hub, reg, bump=rtp.rust_bump).run()
     pulls = hub.wrote("POST", f"{MODEL}/pulls")
     assert [p["title"] for p in pulls] == [
         "chore(deps): bump openjd-rs crates (openjd-sessions 0.13.0)"
@@ -365,10 +453,10 @@ def test_model_bump_pr_opens_with_cargo_files_when_the_licenses_cannot_be_regene
     assert "`bash scripts/check_third_party_licenses.sh --update`" in pulls[0]["body"]
     tree = {e["path"]: e["content"] for e in hub.wrote("POST", f"{MODEL}/git/trees")[0]["tree"]}
     assert tree == {
-        "Cargo.lock": "updated lock",
+        "Cargo.lock": lock({"openjd-sessions": "0.13.0"}),
         rt.CARGO_TOML: CARGO.replace('sessions = "0.12.1"', 'sessions = "0.13.0"'),
     }
-    assert "::warning title=release-train-licenses::" in capsys.readouterr().out
+    assert "::warning title=release-train-licenses::" in hub.plan_out
 
 
 # -- bump PRs ---------------------------------------------------------------------------------------------------
@@ -395,18 +483,16 @@ def test_a_superseded_untouched_pr_is_closed_and_a_rerun_opens_no_duplicate() ->
 # -- config -----------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("text", "message"),
-    [
-        pytest.param(
-            '{"owners": {"someone": "x"}}', "owners has unknown key 'someone'", id="owner"
-        ),
-        pytest.param('{"branches": {"openjd-cli": "a..b"}}', "branches.openjd-cli", id="branch"),
-    ],
-)
-def test_a_malformed_config_is_refused(text: str, message: str) -> None:
-    with pytest.raises(ValueError, match=re.escape(message)):
-        rt.config(text)
+def test_the_profile_comes_from_the_workflows_repository_and_any_other_is_refused() -> None:
+    assert rt.profile(OWN).repos["wa"].full == WA
+    fork: rt.Config = rt.profile("seant-aws/openjd-dot-github")
+    assert (fork.repos["model"].full, fork.repos["model"].branch) == (
+        "seant-aws/openjd-model-for-python",
+        "rt-ci",
+    )
+    with pytest.raises(ValueError, match="runs only in OpenJobDescription/.github"):
+        rt.profile("someone/.github")
+    assert "RELEASE_TRAIN_CONFIG" not in WORKFLOW.read_text()
 
 
 # -- releases ---------------------------------------------------------------------------------------------------
@@ -529,7 +615,7 @@ def test_an_action_post_falls_back_to_the_default_webhook_only_on_a_4xx_and_neve
 # -- errors, schedule -------------------------------------------------------------------------------------------
 
 
-def test_a_failing_repo_does_not_stop_the_others_alerts_once_and_posts_what_it_owes_on_recovery(
+def test_a_failing_repo_does_not_stop_the_others_and_alerts_once(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     hub, reg = Hub(), Reg()
@@ -543,17 +629,414 @@ def test_a_failing_repo_does_not_stop_the_others_alerts_once_and_posts_what_it_o
     second = make(hub, reg)
     second.run()
     assert ("workflow_error", WA) not in events(second)
-    next_run(hub, capsys.readouterr().out, 20)
-    hub.fail.clear()
-    hub.repo(WA)["releases"].append(release("0.33.1", T - timedelta(minutes=5)))
-    third = make(hub, reg)
-    third.run()
-    assert events(third) == [("released", WA)]
 
 
 def test_a_disabled_run_is_skipped_so_it_never_starts_the_next_window() -> None:
-    workflow: str = (Path(__file__).parents[1] / "workflows" / "release_train.yml").read_text()
-    job: str = workflow.split("\n  train:\n", 1)[1].split("\n    steps:", 1)[0]
-    assert "    if: vars.RELEASE_TRAIN_ENABLED == 'true' || inputs.dry_run\n" in job + "\n"
+    jobs: dict[str, Any] = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    enabled: str = "vars.RELEASE_TRAIN_ENABLED == 'true' || inputs.dry_run"
+    assert (jobs["plan"]["if"], jobs["train"]["if"]) == (enabled, f"always() && ({enabled})")
     runs = [run(1, T - timedelta(minutes=30)), run(2, T - timedelta(minutes=10), "skipped")]
     assert rt.window(runs, 9, T) == (T - timedelta(minutes=30), 1)
+
+
+# -- the job split: what runs where (P1, P2, P9, P13) ------------------------------------------------------------
+
+THIRD_PARTY = re.compile(r"pip|cargo|maturin|npx|npm|\buv\b|git clone|semantic-release|_plan\.py")
+TRUSTED = ("actions/checkout@", "actions/setup-python@", "actions/download-artifact@")
+
+
+def test_jobs_with_secrets_run_no_third_party_tools() -> None:
+    jobs: dict[str, Any] = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    held: list[str] = [n for n, j in jobs.items() if "environment" in j or "secrets." in str(j)]
+    assert held == ["train"]
+    for step in jobs["train"]["steps"]:
+        if "uses" in step:
+            assert step["uses"].startswith(TRUSTED) and re.search(r"@[0-9a-f]{40}$", step["uses"])
+        else:
+            assert step["run"].startswith("python .github/scripts/release_train.py")
+            assert not THIRD_PARTY.search(step["run"])
+
+
+def test_the_plan_job_has_no_secrets_environment_or_write_permissions() -> None:
+    doc: dict[str, Any] = yaml.safe_load(WORKFLOW.read_text())
+    plan: dict[str, Any] = doc["jobs"]["plan"]
+    assert doc["permissions"] == {} and "environment" not in plan and "secrets." not in str(plan)
+    assert set(plan["permissions"].values()) == {"read"}
+    assert "github.token" in str(plan["steps"])  # the only credential it gets
+
+
+def test_the_train_script_imports_only_the_standard_library_and_not_subprocess() -> None:
+    tree: ast.Module = ast.parse((HERE / "release_train.py").read_text())
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module.split(".")[0])
+    assert names <= set(sys.stdlib_module_names)
+    assert "subprocess" not in names and "release_train_plan" not in names
+
+
+def test_every_token_write_goes_through_write_and_none_merges_or_approves() -> None:
+    source: str = (HERE / "release_train.py").read_text()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.FunctionDef):
+            for call in ast.walk(node):
+                api: bool = (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Call)
+                    and ast.unparse(call.func) == "self.api(TOKEN)"
+                )
+                if api and node.name != "write":
+                    assert isinstance(call, ast.Call)
+                    assert ast.unparse(call.args[0]) == "'GET'", node.name
+    assert not re.search(r"/merge\b|/reviews\b|auto_merge|graphql", source, re.I)
+
+
+def test_the_keepalive_uses_github_token() -> None:
+    hub, tokens = Hub(), []
+    api: Callable[[str], rt.Api] = hub.api
+
+    def recording(token: str) -> rt.Api:
+        tokens.append(token)
+        return api(token)
+
+    hub.api = recording  # type: ignore[method-assign]
+    train(hub).keepalive()
+    assert tokens == ["GITHUB_TOKEN"] and len(hub.wrote("PUT", "/release_train.yml/enable")) == 1
+
+
+# -- plan.json is untrusted (P2) ---------------------------------------------------------------------------------
+
+
+def _doc() -> dict[str, Any]:
+    files: dict[str, str] = fake_rust(
+        rt.PROFILES[OWN].repos["model"], {"openjd-sessions": "0.13.0"}, BASE
+    )[0]
+    kickoff: dict[str, Any] = {"repo": "cli", "head": BASE, "releasable": True, "error": None}
+    rust: dict[str, Any] = {"repo": "model", "head": BASE, "crates": {"openjd-sessions": "0.13.0"}}
+    rust |= {"files": files, "licenses_error": None, "error": None}
+    doc: dict[str, Any] = {"schema": 1, "run_id": 100, "profile": OWN, "epoch": iso(T)}
+    return doc | {"kickoff": [kickoff], "rust": rust, "capped": []}
+
+
+def _set(path: str, value: Any) -> Callable[[dict[str, Any]], None]:
+    """Set the value at `path` (keys joined by " > ")."""
+
+    def change(doc: dict[str, Any]) -> None:
+        *parents, last = path.split(" > ")
+        node: Any = doc
+        for p in parents:
+            node = node[int(p)] if p.isdigit() else node[p]
+        node[last] = value
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        pytest.param(_set("extra", 1), "exactly the keys", id="unknown-key"),
+        pytest.param(_set("kickoff > 0 > extra", 1), "exactly the keys", id="unknown-kickoff-key"),
+        pytest.param(_set("kickoff > 0 > repo", "rs"), "outside this profile", id="repo-outside"),
+        pytest.param(_set("rust > files > setup.py", "x"), "rust files", id="other-file"),
+        pytest.param(
+            _set("rust > files > Cargo.lock", "x" * (rt.PLAN_FILE_MAX + 1)), "at most", id="big"
+        ),
+        pytest.param(_set("rust > files > Cargo.lock", "\ud800"), "not UTF-8", id="not-utf8"),
+        pytest.param(
+            _set("rust > crates > openjd-sessions", "0.13.0-rc1"), "version", id="version"
+        ),
+        pytest.param(_set("kickoff > 0 > head", "HEAD"), "head must match", id="sha"),
+        pytest.param(_set("run_id", 99), "another run", id="run-id"),
+        pytest.param(_set("kickoff > 0 > error", "x" * 301), "printable", id="long-error"),
+        pytest.param(_set("rust > error", "a\n::warning::b"), "printable", id="newline-error"),
+        pytest.param(_set("capped", ["rust:../x"]), "capped entry", id="capped"),
+    ],
+)
+def test_a_plan_artifact_that_breaks_a_rule_is_refused_whole(
+    change: Callable[[dict[str, Any]], None], message: str
+) -> None:
+    good: dict[str, Any] = _doc()
+    assert rt.validate_plan(json.dumps(good), rt.PROFILES[OWN], OWN, 100) == good
+    change(good)
+    with pytest.raises(rt.PlanError, match=re.escape(message)):
+        rt.validate_plan(json.dumps(good), rt.PROFILES[OWN], OWN, 100)
+
+
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        pytest.param(lambda d: None, "opened #", id="valid"),
+        pytest.param(_set("rust > head", "2" * 40), "waiting", id="other-head"),
+        pytest.param(
+            _set("rust > crates", {"openjd-expr": "0.18.2"}), "waiting", id="other-crates"
+        ),
+        pytest.param(
+            _set("rust > files > rust-bindings/Cargo.toml", CARGO + 'evil = "1"\n'),
+            "ERROR RuntimeError: the plan job's rust-bindings/Cargo.toml is not the pin change alone",
+            id="cargo-toml",
+        ),
+        pytest.param(
+            _set("rust > files > Cargo.lock", lock({"openjd-sessions": "0.12.9"})),
+            "does not hold openjd-sessions 0.13.0",
+            id="lock-version",
+        ),
+        pytest.param(
+            _set(
+                "rust > files > Cargo.lock",
+                lock({"openjd-sessions": "0.13.0"}).replace(CRATES_IO, "git+https://x.example/y"),
+            ),
+            "a source other than crates.io",
+            id="lock-source",
+        ),
+    ],
+)
+def test_the_rust_bump_is_used_only_for_the_head_and_crates_this_job_reads(
+    change: Callable[[dict[str, Any]], None], outcome: str
+) -> None:
+    hub, reg = Hub(), Reg()
+    reg.crates["openjd-sessions"] = "0.13.0"
+    doc: dict[str, Any] = _doc()
+    doc["kickoff"], doc["epoch"] = [], iso(rt.epoch(hub.own_runs, T, False))
+    change(doc)
+    t: rt.Train = train(
+        hub, reg, planned=rt.validate_plan(json.dumps(doc), rt.PROFILES[OWN], OWN, 100)
+    )
+    t.run()
+    model: str = next(
+        x for x in t.log if x.startswith("model: ") and ("ERROR" in x or "#" in x or "wait" in x)
+    )
+    assert outcome in model
+    assert len(hub.wrote("POST", f"{MODEL}/pulls")) == (1 if outcome.startswith("opened") else 0)
+
+
+def test_a_failed_plan_still_opens_python_bumps_dispatches_and_posts() -> None:
+    hub = Hub()
+    hub.repo(MODEL)["releases"].append(release("0.16.0", T - timedelta(minutes=5)))
+    _merged_pr(hub, CLI)
+    t: rt.Train = make(hub, check=lambda r: True)  # the plan would dispatch nothing: no kickoff
+    t.planned, t.plan_error = rt.read_plan("/nonexistent", "failure", rt.PROFILES[OWN], OWN, 100)
+    t.run()
+    assert [p["title"] for p in hub.wrote("POST", f"{SESSIONS}/pulls")] == [
+        "feat!: Require openjd-model 0.16"
+    ]
+    assert hub.wrote("POST", f"{CLI}/actions/workflows/release_bump.yml/dispatches")
+    assert ("released", MODEL) in events(t) and ("workflow_error", OWN) in events(t)
+    assert t.sent[-1]["reason"] == "RuntimeError: the plan job ended failure"
+
+
+def test_the_train_ignores_annotations_from_the_plan_job(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub = Hub()
+    make(hub).run()
+    hub.plan_out = f"::warning title={rt.ERROR_TITLE}::wa: forged\n"  # hostile code in the plan job
+    next_run(hub, capsys.readouterr().out, 10)
+    hub.fail[rf"^/repos/{WA}/"] = 401
+    t: rt.Train = make(hub)
+    t.run()
+    assert ("workflow_error", WA) in events(t)
+
+
+# -- the ref guard (P3) and bump PRs (P6-P8) -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "main",
+        "mainline",
+        "refs/heads/x",
+        "release-train/bump-../a",
+        "release-train/bumpx",
+        "release-train/bump-",
+    ],
+)
+def test_every_ref_write_and_pr_head_goes_through_guard_branch(branch: str) -> None:
+    hub = Hub()
+    t: rt.Train = train(hub)
+    assert rt.guard_branch("release-train/bump-0a1b2c3d") == "release-train/bump-0a1b2c3d"
+    with pytest.raises(ValueError, match="refused to write"):
+        t.delete_branch("model", branch)
+    with pytest.raises(ValueError, match="refused to write"):
+        t.write("model", "x", "POST", "/git/refs", {"ref": f"refs/heads/{branch}", "sha": BASE})
+    with pytest.raises(ValueError, match="refused to write"):
+        t.write("model", "x", "PATCH", f"/git/refs/heads/{branch}", {"sha": BASE})
+    with pytest.raises(ValueError, match="refused to write"):
+        t.write("model", "x", "POST", "/pulls", {"head": branch, "base": "mainline"})
+    assert hub.writes == []
+
+
+@pytest.mark.parametrize(
+    ("commits", "touched"),
+    [
+        pytest.param([{"author": {"login": BOT}, "committer": {"login": BOT}}], False, id="bot"),
+        pytest.param(
+            [{"author": {"login": BOT}, "committer": {"login": "ann"}}], True, id="committer"
+        ),
+        pytest.param([{"author": {"login": BOT}, "committer": None}], True, id="login-missing"),
+        pytest.param([{"author": {"login": BOT}, "committer": {"login": BOT}}] * 2, True, id="two"),
+    ],
+)
+def test_human_touched_unless_one_commit_by_the_bot_as_author_and_committer(
+    commits: list[dict[str, Any]], touched: bool
+) -> None:
+    hub = Hub()
+    hub.commits[7] = commits
+    assert (
+        train(hub).human_touched("sessions", pr(7, "release-train/bump-0000aaaa", SESSIONS, OLD))
+        is touched
+    )
+
+
+@pytest.mark.parametrize(("full", "posted"), [(RS, True), ("someone/openjd-rs", False)])
+def test_a_release_plz_pr_from_a_fork_is_not_announced(full: str, posted: bool) -> None:
+    hub = Hub()
+    hub.repo(RS)["pulls"].append(pr(5, "release-plz-2026-12-16", full, T - timedelta(minutes=5)))
+    t: rt.Train = make(hub)
+    t.run()
+    assert (("release_pr_opened", RS) in events(t)) is posted
+
+
+def test_the_bump_pr_uses_the_head_read_first_when_mainline_moves() -> None:
+    hub = Hub()
+    hub.repo(MODEL)["releases"].append(release("0.16.0", T - timedelta(days=2)))
+    moved: str = "2" * 40
+    hub.repo(SESSIONS)["refs"][
+        "mainline"
+    ] = moved  # a merge landed after the pins were read at mainline
+    hub.repo(SESSIONS)["files"][moved, "pyproject.toml"] = SESSIONS_PY + "# merged meanwhile\n"
+    make(hub).run()
+    tree = hub.wrote("POST", f"{SESSIONS}/git/trees")[0]["tree"][0]["content"]
+    assert tree == SESSIONS_016 + "# merged meanwhile\n"
+    assert hub.wrote("POST", f"{SESSIONS}/git/commits")[0]["parents"] == [moved]
+
+
+# -- the memo bounds third-party runs (P5) and survives a failed poll (P10) --------------------------------------
+
+
+def _kickoff_hub() -> Hub:
+    hub = Hub()
+    hub.own_runs[0]["display_title"] = rt.KICKOFF_TITLE
+    return hub
+
+
+def test_kickoff_attempts_are_capped_at_3_per_kickoff_and_repo(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub, checked = _kickoff_hub(), []
+
+    def check(r: rt.Repo) -> bool:
+        checked.append(r.key)
+        raise RuntimeError("semantic-release exited 1")
+
+    trains: list[rt.Train] = polls(hub, capsys, 144, check=check)
+    assert sorted(checked) == sorted(["model", "sessions", "cli", "wa"] * 3)
+    capped: list[str] = [
+        b["reason"] for t in trains for b in t.sent if "attempt cap" in b["reason"]
+    ]
+    assert len(capped) == 1 and "kickoff:model" in capped[0]
+
+
+def test_a_plan_that_times_out_still_counts_its_attempts(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub, checked = _kickoff_hub(), []
+
+    def check(r: rt.Repo) -> bool:
+        checked.append(r.key)
+        raise Killed  # the job timed out in the tool
+
+    polls(hub, capsys, 4, check=check)
+    assert checked == ["model"] * 3
+
+
+def test_retry_ignores_the_memo_once(capsys: pytest.CaptureFixture[str]) -> None:
+    hub, checked = _kickoff_hub(), []
+
+    def check(r: rt.Repo) -> bool:
+        checked.append(r.key)
+        raise RuntimeError("semantic-release exited 1")
+
+    polls(hub, capsys, 4, check=check)
+    assert len(checked) == 12
+    polls(hub, capsys, 1, start=5, check=check, retry=True)
+    assert len(checked) == 16
+
+
+def test_rust_bump_attempts_are_capped_per_head_and_per_target_set(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub, reg, heads = Hub(), Reg(), []
+    reg.crates["openjd-sessions"] = "0.13.0"
+
+    def bump(r: rt.Repo, crates: dict[str, str], head: str) -> tuple[dict[str, str], str | None]:
+        heads.append(head)
+        raise RuntimeError("cargo update failed")
+
+    for i, head in enumerate(("2" * 40, "3" * 40, "4" * 40)):
+        hub.repo(MODEL)["refs"]["mainline"] = head
+        hub.repo(MODEL)["files"][head, rt.CARGO_TOML] = CARGO
+        polls(hub, capsys, 4, start=1 + 4 * i, reg=reg, bump=bump)
+    assert heads == ["2" * 40] * 3 + ["3" * 40] * 3
+
+
+@pytest.mark.parametrize("which", ["kickoff", "rust"])
+def test_the_train_fails_one_poll_and_succeeds_the_next(
+    which: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub, reg, checked, bumped = _kickoff_hub(), Reg(), [], []
+    if which == "rust":
+        reg.crates["openjd-sessions"] = "0.13.0"
+
+    def check(r: rt.Repo) -> bool:
+        checked.append(r.key)
+        return r.key == "model"
+
+    def bump(r: rt.Repo, crates: dict[str, str], head: str) -> tuple[dict[str, str], str | None]:
+        bumped.append(head)
+        return fake_rust(r, crates, head)
+
+    hub.fail[r"/check-runs/\d*2/annotations"] = (
+        500  # the train job fails; the plan job reads its own
+    )
+    polls(hub, capsys, 1, reg=reg, check=check, bump=bump)
+    hub.fail.clear()
+    polls(hub, capsys, 2, start=2, reg=reg, check=check, bump=bump)
+    dispatched = hub.wrote("POST", f"{MODEL}/actions/workflows/release_bump.yml/dispatches")
+    if which == "kickoff":
+        assert (checked.count("model"), len(dispatched)) == (1, 1)
+    else:
+        assert (len(bumped), len(hub.wrote("POST", f"{MODEL}/pulls"))) == (2, 1)
+
+
+# -- latency (P11) and the window (P12) --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("which", ["rust", "kickoff"])
+def test_one_poll_has_no_added_delay(which: str) -> None:
+    hub, reg = Hub(), Reg()
+    if which == "rust":
+        reg.crates["openjd-sessions"] = "0.13.0"
+    hub.bump_opens[MODEL] = pr(
+        12, "bump/0.16.0", MODEL, T + timedelta(minutes=3), "chore(release): 0.16.0"
+    )
+    t: rt.Train = make(hub, reg, kickoff=which == "kickoff", check=lambda r: r.key == "model")
+    t.run()
+    if which == "rust":
+        assert [p["title"] for p in hub.wrote("POST", f"{MODEL}/pulls")] == [
+            "chore(deps): bump openjd-rs crates (openjd-sessions 0.13.0)"
+        ]
+    else:
+        assert hub.wrote("POST", f"{MODEL}/actions/workflows/release_bump.yml/dispatches")
+        assert ("release_pr_opened", MODEL) in events(t)
+
+
+def test_the_window_starts_at_the_previous_run_whatever_its_result() -> None:
+    runs = [
+        run(1, T - timedelta(minutes=30)),
+        run(2, T - timedelta(minutes=20), "failure"),
+        run(3, T - timedelta(minutes=10), "cancelled"),
+    ]
+    assert rt.window(runs, 9, T) == (T - timedelta(minutes=20), 2)
