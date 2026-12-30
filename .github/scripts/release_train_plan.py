@@ -227,9 +227,15 @@ def read_memo(train: Train, runs: list[Json]) -> Json | None:
 
 
 def print_memo(memo: Json) -> None:
+    """Print the memo with the newest RUST_SETS target sets (the oldest goes first). A set gains a head only by an
+    attempt, so it holds at most RUST_SET_CAP heads, and a memo this job wrote is about 1,000 bytes: 4 kickoff
+    entries of about 80 and 2 sets of about 300. Only a forged memo is cut for size, and never its newest set, the
+    one in use, so a trim cannot reset that set's caps."""
     memo["seq"] += 1
+    while len(memo["rust"]) > RUST_SETS:
+        del memo["rust"][next(iter(memo["rust"]))]
     text: str = json.dumps(memo, separators=(",", ":"), sort_keys=True)
-    while len(text) > MEMO_MAX and memo["rust"]:  # the oldest target set goes first
+    while len(text) > MEMO_MAX and len(memo["rust"]) > 1:
         del memo["rust"][next(iter(memo["rust"]))]
         text = json.dumps(memo, separators=(",", ":"), sort_keys=True)
     print(f"::notice title={MEMO_TITLE}::{text}", flush=True)

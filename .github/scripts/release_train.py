@@ -52,9 +52,18 @@ BUMP_POLL_S = 15.0
 CLOSED_PAGES = 5  # closed PRs are read newest update first, at most this many pages of 100
 
 BRANCH_PREFIX = "release-train/bump-"
-# The only refs the train creates, updates or deletes, and the only PR heads it opens (guard_branch).
+# The only refs the train creates or deletes, and the only PR heads it opens (guard_branch).
 TRAIN_BRANCH = re.compile(re.escape(BRANCH_PREFIX) + r"[A-Za-z0-9._+-]{1,200}")
 BUMP_WORKFLOW = "release_bump.yml"
+# Every (method, path) Train.write sends, relative to /repos/{owner}/{repo}; anything else is refused.
+WRITES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(r"/git/(?:trees|commits|refs)")),
+    ("DELETE", re.compile(r"/git/refs/heads/.+")),
+    ("POST", re.compile(r"/pulls")),
+    ("PATCH", re.compile(r"/pulls/\d+")),  # close only (Train.write checks the body)
+    ("POST", re.compile(r"/issues/\d+/comments")),
+    ("POST", re.compile(r"/actions/workflows/" + re.escape(BUMP_WORKFLOW) + r"/dispatches")),
+)
 PUBLISH_WORKFLOW = "release_publish.yml"
 SELF_WORKFLOW = "release_train.yml"
 DRY_SUFFIX = "(dry run)"
@@ -566,7 +575,7 @@ def validate_plan(text: str, cfg: Config, profile_name: str, run_id: int) -> Jso
         if k["repo"] not in cfg.repos or k["repo"] == "rs":
             raise PlanError("a kickoff entry names a repository outside this profile")
         _match(k["head"], PLAN_SHA, "kickoff head")
-        if k["releasable"] not in (True, False, None):
+        if not (type(k["releasable"]) is bool or k["releasable"] is None):
             raise PlanError("kickoff releasable must be true, false or null")
         _text(k["error"], "kickoff error")
     capped: Any = doc["capped"]
@@ -603,7 +612,8 @@ def read_plan(
     path: str, result: str, cfg: Config, profile_name: str, run_id: int
 ) -> tuple[Json | None, str]:
     """(plan.json, the plan job's error or ""). A plan job that failed but wrote a valid file still has its entries
-    used; a file that breaks any rule is refused whole."""
+    used; a file that breaks any rule, or that makes the validator raise anything at all, is refused whole.
+    """
     error: str = "" if result == "success" else f"the plan job ended {result or 'without a result'}"
     try:
         with open(path, "rb") as f:
@@ -612,8 +622,12 @@ def read_plan(
         return None, error or "the plan job uploaded no plan.json"
     try:
         return validate_plan(raw.decode("utf-8"), cfg, profile_name, run_id), error
-    except (PlanError, UnicodeDecodeError) as e:
-        return None, f"plan.json refused: {e}"[:PLAN_TEXT_MAX]
+    # Any exception on untrusted input (deep nesting, a bad date, a huge number, a wrong type) refuses the plan,
+    # so a crafted plan.json can never stop the rest of the train.
+    except Exception as e:  # noqa: BLE001
+        why: str = str(e) if isinstance(e, PlanError) else f"{type(e).__name__}: {e}"
+        text: str = "".join(c if c.isprintable() else " " for c in f"plan.json refused: {why}")
+        return None, text[:PLAN_TEXT_MAX]
 
 
 def check_lock(text: str, changed: dict[str, str]) -> None:
@@ -935,8 +949,15 @@ class Train:
     # -- writes --
 
     def write(self, key: str, what: str, method: str, path: str, body: Any = None) -> Any:
-        """Every write the train sends to a repository. A ref (create, update, delete) or a new PR's head that is
-        not a train branch is refused before anything is sent (guard_branch)."""
+        """Every write the train sends to a repository. A write not in WRITES, a PR update other than a close, and
+        a ref (create, delete) or new PR head that is not a train branch (guard_branch) are refused before anything
+        is sent."""
+        if not any(method == m and p.fullmatch(path) for m, p in WRITES):
+            raise ValueError(
+                f"refused to write {method} {path}: not a write the release train makes"
+            )
+        if method == "PATCH" and body != {"state": "closed"}:
+            raise ValueError(f"refused to write {method} {path}: the train only closes PRs")
         if path.startswith("/git/refs"):
             ref: str = (
                 str((body or {}).get("ref", "")) if method == "POST" else path[len("/git/") :]
@@ -1515,6 +1536,12 @@ def _merged_train(pr: Json) -> bool:
 # -- entry point ------------------------------------------------------------------------------------------------
 
 
+def summary_block(lines: list[str]) -> str:
+    """The step summary's code block. Backticks become quotes, so no line (a plan error from the plan job, an
+    API message) can close the fence and write Markdown into the summary."""
+    return "```\n" + "\n".join(lines).replace("`", "'") + "\n```\n"
+
+
 def main(argv: list[str]) -> int:
     env: os._Environ[str] = os.environ
 
@@ -1546,7 +1573,7 @@ def main(argv: list[str]) -> int:
         if summary := env.get("GITHUB_STEP_SUMMARY", ""):
             lines: list[str] = train.log + [f"Slack: {b['title']}" for b in train.sent]
             with open(summary, "a", encoding="utf-8") as f:
-                f.write("```\n" + "\n".join(lines) + "\n```\n")
+                f.write(summary_block(lines))
 
 
 if __name__ == "__main__":

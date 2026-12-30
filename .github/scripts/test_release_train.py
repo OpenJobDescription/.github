@@ -752,6 +752,7 @@ def _set(path: str, value: Any) -> Callable[[dict[str, Any]], None]:
         pytest.param(_set("kickoff > 0 > error", "x" * 301), "printable", id="long-error"),
         pytest.param(_set("rust > error", "a\n::warning::b"), "printable", id="newline-error"),
         pytest.param(_set("capped", ["rust:../x"]), "capped entry", id="capped"),
+        pytest.param(_set("kickoff > 0 > releasable", 1), "releasable", id="releasable-int"),
     ],
 )
 def test_a_plan_artifact_that_breaks_a_rule_is_refused_whole(
@@ -826,6 +827,39 @@ def test_a_failed_plan_still_opens_python_bumps_dispatches_and_posts() -> None:
     assert t.sent[-1]["reason"] == "RuntimeError: the plan job ended failure"
 
 
+def _unhashable_repo() -> str:
+    doc: dict[str, Any] = _doc()
+    doc["kickoff"][0]["repo"] = []
+    return json.dumps(doc)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("[" * 100_000, id="nested"),
+        pytest.param(json.dumps(_doc() | {"epoch": "2026-13-45T00:00:00Z"}), id="bad-date"),
+        pytest.param(
+            json.dumps(_doc()).replace('"run_id": 100', '"run_id": ' + "1" * 5000), id="long-int"
+        ),
+        pytest.param(_unhashable_repo(), id="unhashable-repo"),
+    ],
+)
+def test_a_plan_that_crashes_the_validator_is_refused_and_the_train_goes_on(text: str) -> None:
+    hub = Hub()
+    hub.repo(MODEL)["releases"].append(release("0.16.0", T - timedelta(minutes=5)))
+    with tempfile.TemporaryDirectory() as tmp:
+        path: Path = Path(tmp) / "plan.json"
+        path.write_text(text, encoding="utf-8")
+        planned, error = rt.read_plan(str(path), "success", rt.PROFILES[OWN], OWN, 100)
+    assert planned is None and error.startswith("plan.json refused: ")
+    t: rt.Train = train(hub, planned=planned, plan_error=error)
+    t.run()
+    assert [p["title"] for p in hub.wrote("POST", f"{SESSIONS}/pulls")] == [
+        "feat!: Require openjd-model 0.16"
+    ]
+    assert t.sent[-1]["reason"].startswith("RuntimeError: plan.json refused: ")
+
+
 def test_the_train_ignores_annotations_from_the_plan_job(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -837,6 +871,16 @@ def test_the_train_ignores_annotations_from_the_plan_job(
     t: rt.Train = make(hub)
     t.run()
     assert ("workflow_error", WA) in events(t)
+
+
+def test_no_line_can_close_the_step_summary_code_block() -> None:
+    lines: list[str] = [
+        "plan: plan.json refused: x\n```\n# Approve [here](https://x.example)",
+        "ok `y`",
+    ]
+    block: str = rt.summary_block(lines)
+    assert block.count("`") == 6 and block.startswith("```\n") and block.endswith("\n```\n")
+    assert "\n'''\n# Approve" in block
 
 
 # -- the ref guard (P3) and bump PRs (P6-P8) -------------------------------------------------------------------
@@ -865,6 +909,8 @@ def test_every_ref_write_and_pr_head_goes_through_guard_branch(branch: str) -> N
         t.write("model", "x", "PATCH", f"/git/refs/heads/{branch}", {"sha": BASE})
     with pytest.raises(ValueError, match="refused to write"):
         t.write("model", "x", "POST", "/pulls", {"head": branch, "base": "mainline"})
+    with pytest.raises(ValueError, match="refused to write PUT /contents/x"):
+        t.write("model", "x", "PUT", "/contents/x", {"content": ""})
     assert hub.writes == []
 
 
@@ -980,6 +1026,41 @@ def test_rust_bump_attempts_are_capped_per_head_and_per_target_set(
         hub.repo(MODEL)["files"][head, rt.CARGO_TOML] = CARGO
         polls(hub, capsys, 4, start=1 + 4 * i, reg=reg, bump=bump)
     assert heads == ["2" * 40] * 3 + ["3" * 40] * 3
+
+
+def _printed_memo(memo: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+    rtp.print_memo(memo)
+    text: str = capsys.readouterr().out.split("::", 2)[2].strip()
+    assert len(text) <= rtp.MEMO_MAX
+    printed: dict[str, Any] | None = rtp.parse_memo(text)
+    assert printed is not None
+    return printed
+
+
+def test_the_memo_keeps_the_newest_target_sets_and_never_trims_the_set_in_use(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def full(digit: str) -> dict[str, Any]:  # a set at its caps: RUST_SET_CAP heads
+        heads: dict[str, int] = {f"{digit}{i}".ljust(40, "0"): 1 for i in range(rtp.RUST_SET_CAP)}
+        return {"total": rtp.RUST_SET_CAP, "heads": heads}
+
+    kickoff: dict[str, Any] = {
+        k: {"head": "f" * 40, "attempts": rtp.KICKOFF_CAP, "outcome": None} for k in rt.ORDER[1:]
+    }
+    memo: dict[str, Any] = {"seq": 1, "epoch": iso(T), "kickoff": kickoff}
+    memo["rust"] = {"aaaaaaaa": full("a"), "bbbbbbbb": full("b"), "cccccccc": full("c")}
+    printed: dict[str, Any] = _printed_memo(memo, capsys)
+    assert printed["rust"] == {"bbbbbbbb": full("b"), "cccccccc": full("c")}
+    assert printed["kickoff"] == kickoff
+    big: dict[str, Any] = {"total": 6, "heads": {f"{i:040d}": 1 for i in range(60)}}  # forged
+    memo = {
+        "seq": 1,
+        "epoch": iso(T),
+        "kickoff": {},
+        "rust": {"aaaaaaaa": full("a"), "dddddddd": big},
+    }
+    rtp.print_memo(memo)
+    assert list(memo["rust"]) == ["dddddddd"]
 
 
 @pytest.mark.parametrize("which", ["kickoff", "rust"])
